@@ -1,0 +1,10 @@
+# Build output
+/target
+
+# Internal planning, research spikes and agent instructions: kept locally,
+# not published.
+/docs/
+/spikes/
+/AGENTS.md
+/CLAUDE.md
+/.claude/

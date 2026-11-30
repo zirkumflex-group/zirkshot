@@ -1,0 +1,98 @@
+//! Notification-area icon, its menu and balloon notifications.
+
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::wide;
+
+const ICON_ID: u32 = 1;
+pub const COMMAND_CAPTURE: usize = 1;
+pub const COMMAND_QUIT: usize = 2;
+
+/// Copies `text` into a fixed-size UTF-16 field, truncated and zero-terminated.
+fn copy_into(target: &mut [u16], text: &str) {
+    let units: Vec<u16> = text.encode_utf16().take(target.len() - 1).collect();
+    target[..units.len()].copy_from_slice(&units);
+    target[units.len()] = 0;
+}
+
+fn data(window: HWND) -> NOTIFYICONDATAW {
+    // SAFETY: NOTIFYICONDATAW is plain data; zero is a valid starting value.
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = window;
+    data.uID = ICON_ID;
+    data
+}
+
+/// Adds the icon. `callback_message` is sent to `window` for mouse events.
+pub fn add(window: HWND, callback_message: u32, tip: &str) {
+    let mut data = data(window);
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = callback_message;
+    copy_into(&mut data.szTip, tip);
+    // SAFETY: loading a stock icon; the structure is fully initialised.
+    unsafe {
+        data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        Shell_NotifyIconW(NIM_ADD, &data);
+    }
+}
+
+pub fn remove(window: HWND) {
+    // SAFETY: removing our own icon.
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &data(window)) };
+}
+
+pub fn notify(window: HWND, title: &str, text: &str) {
+    let mut data = data(window);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    copy_into(&mut data.szInfoTitle, title);
+    copy_into(&mut data.szInfo, text);
+    // SAFETY: modifying our own icon with initialised data.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
+/// Shows the menu at the mouse position and returns the chosen command.
+pub fn show_menu(window: HWND) -> Option<usize> {
+    // SAFETY: the menu is created, shown and destroyed here; `window` is ours.
+    unsafe {
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, COMMAND_CAPTURE, wide("Capture").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(menu, MF_STRING, COMMAND_QUIT, wide("Quit").as_ptr());
+        let mut point = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut point);
+        // Needed so the menu closes when the user clicks elsewhere.
+        SetForegroundWindow(window);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            window,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        (chosen > 0).then_some(chosen as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_into;
+
+    #[test]
+    fn copy_into_truncates_and_terminates() {
+        let mut field = [0xFFFFu16; 4];
+        copy_into(&mut field, "abcdef");
+        assert_eq!(field, [97, 98, 99, 0]);
+        copy_into(&mut field, "x");
+        assert_eq!(&field[..2], &[120, 0]);
+    }
+}

@@ -1,0 +1,285 @@
+//! Rectangles in physical pixels of the virtual desktop, and composing a
+//! selection that may span several monitors into one image.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn from_points(a: (i32, i32), b: (i32, i32)) -> Rect {
+        Rect {
+            left: a.0.min(b.0),
+            top: a.1.min(b.1),
+            right: a.0.max(b.0),
+            bottom: a.1.max(b.1),
+        }
+    }
+
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width() == 0 || self.height() == 0
+    }
+
+    pub fn intersect(&self, other: &Rect) -> Rect {
+        Rect {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
+    /// The smallest rectangle holding both. An empty rectangle adds nothing.
+    pub fn union(&self, other: &Rect) -> Rect {
+        if self.is_empty() {
+            return *other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        Rect {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    pub fn contains(&self, (x, y): (i32, i32)) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    pub fn offset(&self, dx: i32, dy: i32) -> Rect {
+        Rect {
+            left: self.left + dx,
+            top: self.top + dy,
+            right: self.right + dx,
+            bottom: self.bottom + dy,
+        }
+    }
+
+    pub fn inflate(&self, by: i32) -> Rect {
+        Rect {
+            left: self.left - by,
+            top: self.top - by,
+            right: self.right + by,
+            bottom: self.bottom + by,
+        }
+    }
+
+    /// The same rectangle relative to `origin`'s top-left corner.
+    pub fn relative_to(&self, origin: &Rect) -> Rect {
+        Rect {
+            left: self.left - origin.left,
+            top: self.top - origin.top,
+            right: self.right - origin.left,
+            bottom: self.bottom - origin.top,
+        }
+    }
+}
+
+/// One monitor's pixels: top-down rows of `0x00RRGGBB` (BGRX in memory).
+pub struct Source<'a> {
+    pub rect: Rect,
+    pub pixels: &'a [u32],
+}
+
+pub const DIB_HEADER_LEN: usize = 40;
+
+/// A captured area: `width * height` top-down pixels of `0x00RRGGBB`.
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+}
+
+/// Copies `selection` out of the monitors into one image. Parts of the
+/// selection that no monitor covers stay black.
+pub fn compose(selection: &Rect, sources: &[Source]) -> Option<Image> {
+    if selection.is_empty() {
+        return None;
+    }
+    let (width, height) = (selection.width() as usize, selection.height() as usize);
+    let mut pixels = vec![0u32; width * height];
+    for source in sources {
+        let part = selection.intersect(&source.rect);
+        if part.is_empty() {
+            continue;
+        }
+        let source_width = source.rect.width() as usize;
+        let part_width = part.width() as usize;
+        for y in part.top..part.bottom {
+            let from = (y - source.rect.top) as usize * source_width
+                + (part.left - source.rect.left) as usize;
+            let to = (y - selection.top) as usize * width + (part.left - selection.left) as usize;
+            pixels[to..to + part_width].copy_from_slice(&source.pixels[from..from + part_width]);
+        }
+    }
+    Some(Image {
+        width,
+        height,
+        pixels,
+    })
+}
+
+impl Image {
+    /// A `CF_DIB` clipboard payload: BITMAPINFOHEADER + bottom-up 24-bit rows
+    /// padded to four bytes. 24 bits are used on purpose: GDI captures leave
+    /// the fourth byte zero, which some programs read as "fully transparent".
+    pub fn to_dib(&self) -> Vec<u8> {
+        let (w, h) = (self.width, self.height);
+        let stride = (w * 3).div_ceil(4) * 4;
+        let mut out = vec![0u8; DIB_HEADER_LEN + stride * h];
+        out[0..4].copy_from_slice(&(DIB_HEADER_LEN as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+        out[8..12].copy_from_slice(&(h as i32).to_le_bytes());
+        out[12..14].copy_from_slice(&1u16.to_le_bytes());
+        out[14..16].copy_from_slice(&24u16.to_le_bytes());
+        out[20..24].copy_from_slice(&((stride * h) as u32).to_le_bytes());
+        for (y, row) in self.pixels.chunks_exact(w).enumerate() {
+            let to = DIB_HEADER_LEN + (h - 1 - y) * stride;
+            for (chunk, pixel) in out[to..to + w * 3]
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(row)
+            {
+                chunk.copy_from_slice(&pixel.to_le_bytes()[..3]);
+            }
+        }
+        out
+    }
+
+    /// Top-down rows of red, green and blue bytes, as PNG stores them.
+    pub fn to_rgb(&self) -> Vec<u8> {
+        self.pixels
+            .iter()
+            .flat_map(|pixel| {
+                let [blue, green, red, _] = pixel.to_le_bytes();
+                [red, green, blue]
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn compose_dib(selection: &Rect, sources: &[Source]) -> Option<Vec<u8>> {
+        compose(selection, sources).map(|image| image.to_dib())
+    }
+
+    /// Reads pixel (x, y), counted from the top-left, out of a DIB payload.
+    fn pixel(dib: &[u8], x: usize, y: usize) -> [u8; 3] {
+        let w = i32::from_le_bytes(dib[4..8].try_into().unwrap()) as usize;
+        let h = i32::from_le_bytes(dib[8..12].try_into().unwrap()) as usize;
+        let stride = (w * 3).div_ceil(4) * 4;
+        let at = DIB_HEADER_LEN + (h - 1 - y) * stride + x * 3;
+        dib[at..at + 3].try_into().unwrap()
+    }
+
+    #[test]
+    fn from_points_normalises_any_drag_direction() {
+        assert_eq!(Rect::from_points((5, 9), (1, 2)), rect(1, 2, 5, 9));
+        assert!(Rect::from_points((3, 3), (3, 8)).is_empty());
+    }
+
+    #[test]
+    fn empty_selection_gives_nothing() {
+        assert!(compose_dib(&rect(4, 4, 4, 9), &[]).is_none());
+    }
+
+    #[test]
+    fn header_and_padding_are_correct() {
+        let pixels = vec![0x00112233u32; 9];
+        let source = Source {
+            rect: rect(0, 0, 3, 3),
+            pixels: &pixels,
+        };
+        let dib = compose_dib(&rect(0, 0, 3, 2), &[source]).unwrap();
+        // 3 px * 3 bytes = 9, padded to 12 per row.
+        assert_eq!(dib.len(), DIB_HEADER_LEN + 12 * 2);
+        assert_eq!(&dib[0..4], &40u32.to_le_bytes());
+        assert_eq!(&dib[14..16], &24u16.to_le_bytes());
+        // Memory order is blue, green, red.
+        assert_eq!(pixel(&dib, 2, 1), [0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn selection_spanning_two_monitors_with_negative_origin() {
+        // Left monitor at x = -4..0, right monitor at 0..4, both 2 rows high.
+        let left: Vec<u32> = (0..8).map(|i| 0x000100 + i).collect();
+        let right: Vec<u32> = (0..8).map(|i| 0x000200 + i).collect();
+        let sources = [
+            Source {
+                rect: rect(-4, 0, 0, 2),
+                pixels: &left,
+            },
+            Source {
+                rect: rect(0, 0, 4, 2),
+                pixels: &right,
+            },
+        ];
+        let dib = compose_dib(&rect(-1, 1, 2, 2), &sources).unwrap();
+        // Row 1 of the left monitor ends with pixel index 7; the right starts at 4.
+        assert_eq!(pixel(&dib, 0, 0), [7, 1, 0]);
+        assert_eq!(pixel(&dib, 1, 0), [4, 2, 0]);
+        assert_eq!(pixel(&dib, 2, 0), [5, 2, 0]);
+    }
+
+    #[test]
+    fn area_outside_every_monitor_stays_black() {
+        let pixels = vec![0x00FFFFFFu32; 4];
+        let source = Source {
+            rect: rect(0, 0, 2, 2),
+            pixels: &pixels,
+        };
+        let dib = compose_dib(&rect(1, 1, 3, 3), &[source]).unwrap();
+        assert_eq!(pixel(&dib, 0, 0), [255, 255, 255]);
+        assert_eq!(pixel(&dib, 1, 0), [0, 0, 0]);
+        assert_eq!(pixel(&dib, 1, 1), [0, 0, 0]);
+    }
+
+    #[test]
+    fn rgb_rows_are_top_down_red_first() {
+        let pixels = [0x00112233u32, 0x00445566, 0x00778899, 0x00AABBCC];
+        let source = Source {
+            rect: rect(0, 0, 2, 2),
+            pixels: &pixels,
+        };
+        let image = compose(&rect(0, 0, 2, 2), &[source]).unwrap();
+        let expected = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+        ];
+        assert_eq!(image.to_rgb(), expected);
+    }
+
+    #[test]
+    fn union_ignores_empty_rectangles() {
+        let a = rect(5, 5, 9, 9);
+        assert_eq!(a.union(&Rect::default()), a);
+        assert_eq!(Rect::default().union(&a), a);
+        assert_eq!(a.union(&rect(0, 0, 2, 2)), rect(0, 0, 9, 9));
+    }
+}
