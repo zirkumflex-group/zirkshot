@@ -1,5 +1,6 @@
-//! Antialiased fills on a 32-bit top-down pixel buffer of `0x00RRGGBB`, for
-//! the overlay's border, handles, size label and toolbar. Text is left to GDI.
+//! Antialiased fills and lines on a 32-bit top-down pixel buffer of
+//! `0x00RRGGBB`, for the overlay's border, handles, size label, toolbar and
+//! pen strokes. Text is left to GDI.
 
 use crate::geometry::Rect;
 
@@ -63,6 +64,81 @@ impl<'a> Canvas<'a> {
                     *pixel = colour;
                 } else if coverage > 0.0 {
                     *pixel = blend(*pixel, colour, coverage);
+                }
+            }
+        }
+    }
+
+    /// Draws a line `width` pixels wide with round ends and joins through the
+    /// centres of the pixels at `points`, which are counted from `origin`
+    /// rather than from the canvas corner. A single point gives a dot. Edges
+    /// are antialiased, and where the line crosses itself it is still laid
+    /// down once, so its edges do not get darker there.
+    pub fn polyline(&mut self, points: &[(i32, i32)], origin: (i32, i32), width: f32, colour: u32) {
+        let Some(&first) = points.first() else {
+            return;
+        };
+        let radius = width.max(1.0) / 2.0;
+        let reach = radius.ceil() as i32 + 1;
+        let local = |(x, y): (i32, i32)| (x - origin.0, y - origin.1);
+        // The pixels a segment from `a` to `b` can touch.
+        let around = |a: (i32, i32), b: (i32, i32)| Rect {
+            left: a.0.min(b.0) - reach,
+            top: a.1.min(b.1) - reach,
+            right: a.0.max(b.0) + 1 + reach,
+            bottom: a.1.max(b.1) + 1 + reach,
+        };
+        let bounds = points.iter().fold(Rect::default(), |all, &point| {
+            let point = local(point);
+            all.union(&around(point, point))
+        });
+        let area = bounds.intersect(&self.clip);
+        if area.is_empty() {
+            return;
+        }
+        // Coverage per pixel of `area`, the most any segment gives it.
+        let stride = area.width() as usize;
+        let mut coverage = vec![0u8; stride * area.height() as usize];
+        let segments = points
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .chain((points.len() == 1).then_some((first, first)));
+        for (a, b) in segments {
+            let (a, b) = (local(a), local(b));
+            let part = around(a, b).intersect(&area);
+            if part.is_empty() {
+                continue;
+            }
+            let (ax, ay) = (a.0 as f32 + 0.5, a.1 as f32 + 0.5);
+            let (dx, dy) = ((b.0 - a.0) as f32, (b.1 - a.1) as f32);
+            let length_squared = dx * dx + dy * dy;
+            for y in part.top..part.bottom {
+                let py = y as f32 + 0.5 - ay;
+                let row = (y - area.top) as usize * stride;
+                for x in part.left..part.right {
+                    let px = x as f32 + 0.5 - ax;
+                    // The nearest point of the segment, as a fraction of its length.
+                    let along = if length_squared > 0.0 {
+                        ((px * dx + py * dy) / length_squared).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let distance = (px - along * dx).hypot(py - along * dy);
+                    let cover = (radius + 0.5 - distance).clamp(0.0, 1.0);
+                    let cell = &mut coverage[row + (x - area.left) as usize];
+                    *cell = (*cell).max((cover * 255.0).round() as u8);
+                }
+            }
+        }
+        for y in area.top..area.bottom {
+            let row = (y * self.width) as usize;
+            let cells = &coverage[(y - area.top) as usize * stride..][..stride];
+            for (x, &cover) in (area.left..area.right).zip(cells) {
+                let pixel = &mut self.pixels[row + x as usize];
+                match cover {
+                    0 => {}
+                    255 => *pixel = colour,
+                    _ => *pixel = blend(*pixel, colour, f32::from(cover) / 255.0),
                 }
             }
         }

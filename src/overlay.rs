@@ -4,12 +4,17 @@
 //! The selection stays when the mouse button is released. It can then be
 //! moved, resized by its edges and corners, or replaced by dragging outside
 //! it, and is copied or saved with the toolbar under it or with Ctrl+C (or
-//! Enter) and Ctrl+S.
+//! Enter) and Ctrl+S, or pinned to the screen.
+//!
+//! The pencil in the toolbar turns drawing on: the bar then shows pen colours
+//! and widths, and dragging draws freehand strokes, clipped to the selection
+//! (Ctrl+Z undoes, Ctrl+Y redoes). The strokes are part of what is copied,
+//! saved or pinned.
 //!
 //! Each frame is composed off-screen and reaches the window in one blit, so a
 //! half-drawn frame (the dimmed image over the border, say) is never visible.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
@@ -18,7 +23,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE,
-    VK_RETURN,
+    VK_RETURN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::PCWSTR;
@@ -26,8 +31,9 @@ use windows_sys::core::PCWSTR;
 use crate::capture::{self, Shot, Surface};
 use crate::draw::{Canvas, colorref};
 use crate::geometry::{Image, Rect, Source, compose};
-use crate::selection::{self, Button, Edges, Hit, Toolbar, px};
-use crate::{clipboard, save, tray, wide};
+use crate::ink::Ink;
+use crate::selection::{self, Button, COLOURS, Edges, Hit, Toolbar, WIDTHS, px};
+use crate::{clipboard, pin, save, tray, wide};
 
 const CLASS_NAME: &str = "ZirkshotOverlay";
 const AUTO_CLOSE_TIMER: usize = 1;
@@ -41,7 +47,31 @@ const BUTTON_HOVER: u32 = 0x383838;
 const BUTTON_PRESSED: u32 = 0x474747;
 const CLOSE_HOVER: u32 = 0xC42B1C;
 const CLOSE_PRESSED: u32 = 0xA8241A;
+/// The pencil while drawing is on.
+const ACTIVE: u32 = 0x0067C0;
+const ACTIVE_HOVER: u32 = 0x1975C5;
+/// The chosen pen width.
+const SELECTED: u32 = 0x4A4A4A;
+const SELECTED_HOVER: u32 = 0x555555;
+/// The thin ring that keeps dark pen colours visible on the panel.
+const SWATCH_EDGE: u32 = 0x6E6E6E;
 const TEXT: u32 = 0xF3F3F3;
+
+/// Pen colours (0xRRGGBB) and their names, in toolbar order.
+const PEN_COLOURS: [(u32, &str); COLOURS] = [
+    (0xE53935, "Red"),
+    (0xFDD835, "Yellow"),
+    (0x43A047, "Green"),
+    (0x1E88E5, "Blue"),
+    (0x000000, "Black"),
+    (0xFFFFFF, "White"),
+];
+/// Pen widths in DIPs, their names, and the size of the dot showing each.
+const PEN_WIDTHS: [(f32, &str, f32); WIDTHS] = [
+    (2.0, "Thin", 4.0),
+    (4.0, "Medium", 7.0),
+    (8.0, "Thick", 11.0),
+];
 
 // Sizes, in DIPs.
 const BORDER: f32 = 1.0;
@@ -58,14 +88,59 @@ const LABEL_PADDING: f32 = 8.0;
 const TEXT_SIZE: f32 = 14.0;
 const SMALL_TEXT_SIZE: f32 = 12.0;
 const ICON_SIZE: f32 = 16.0;
+const SWATCH_SIZE: f32 = 16.0;
+/// Around the chosen colour: a gap, then a ring.
+const SWATCH_GAP: f32 = 2.0;
+const SWATCH_RING: f32 = 2.0;
+/// The bar under the pencil showing the pen colour.
+const PEN_BAR_WIDTH: f32 = 14.0;
+const PEN_BAR_HEIGHT: f32 = 3.0;
+const PEN_BAR_BOTTOM: f32 = 3.0;
 
-/// Icon glyph (Segoe Fluent Icons / Segoe MDL2 Assets), label and tooltip.
-fn face(button: Button) -> (u16, &'static str, &'static str) {
+/// Icon glyph (Segoe Fluent Icons / Segoe MDL2 Assets) and label of the
+/// buttons that have one; pen colours and widths are drawn as dots instead.
+fn face(button: Button) -> Option<(u16, &'static str)> {
     match button {
-        Button::Copy => (0xE8C8, "Copy", "Copy to clipboard (Ctrl+C)"),
-        Button::Save => (0xE74E, "Save", "Save as PNG (Ctrl+S)"),
-        Button::Close => (0xE711, "", "Close (Esc)"),
+        Button::Draw => Some((0xE70F, "")),
+        Button::Pin => Some((0xE718, "")),
+        Button::Copy => Some((0xE8C8, "Copy")),
+        Button::Save => Some((0xE74E, "Save")),
+        Button::Close => Some((0xE711, "")),
+        Button::Colour(_) | Button::Width(_) => None,
     }
+}
+
+fn tip(button: Button) -> &'static str {
+    match button {
+        Button::Draw => "Draw (Ctrl+Z undoes)",
+        Button::Colour(i) => PEN_COLOURS[i].1,
+        Button::Width(i) => PEN_WIDTHS[i].1,
+        Button::Pin => "Pin to the screen (Esc closes it)",
+        Button::Copy => "Copy to clipboard (Ctrl+C)",
+        Button::Save => "Save as PNG (Ctrl+S)",
+        Button::Close => "Close (Esc)",
+    }
+}
+
+/// Indexes into `PEN_COLOURS` and `PEN_WIDTHS`.
+#[derive(Clone, Copy, PartialEq)]
+struct Pen {
+    colour: usize,
+    width: usize,
+}
+
+thread_local! {
+    /// The pen last chosen, for the next capture; red and medium at first.
+    static PEN: Cell<Pen> = const { Cell::new(Pen { colour: 0, width: 1 }) };
+}
+
+/// What the toolbar shows besides its layout.
+#[derive(Clone, Copy, PartialEq)]
+struct ToolbarState {
+    hover: Option<Button>,
+    pressed: Option<Button>,
+    drawing: bool,
+    pen: Pen,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -88,6 +163,8 @@ enum Drag {
     },
     /// A toolbar button is held down; it acts if released over it.
     Press(Button),
+    /// A pen stroke is being drawn.
+    Draw,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,6 +173,8 @@ enum Target {
     /// The toolbar between its buttons.
     Toolbar,
     Selection(Hit),
+    /// Anywhere off the toolbar while drawing is on.
+    Ink,
 }
 
 struct Fonts {
@@ -155,6 +234,12 @@ struct Session {
     selection: Rect,
     drag: Drag,
     hover: Option<Button>,
+    /// Whether dragging draws (the pencil is on).
+    drawing: bool,
+    pen: Pen,
+    ink: Ink,
+    /// Where the ink changed since the last repaint was requested.
+    inked: Rect,
 }
 
 /// The areas a frame's decorations cover and what they show, to repaint
@@ -166,8 +251,7 @@ struct Parts {
     /// selection grows from a fixed top-left corner.
     size: (i32, i32),
     toolbar: Rect,
-    hover: Option<Button>,
-    pressed: Option<Button>,
+    tools: ToolbarState,
 }
 
 impl Session {
@@ -200,13 +284,23 @@ impl Session {
         }
     }
 
+    fn toolbar_state(&self) -> ToolbarState {
+        ToolbarState {
+            hover: self.hover,
+            pressed: self.pressed(),
+            drawing: self.drawing,
+            pen: self.pen,
+        }
+    }
+
     /// The toolbar and the monitor it is on, while the selection is at rest
-    /// (including a click outside it that has not become a drag yet).
+    /// (including while drawing, and a click outside it that has not become a
+    /// drag yet).
     fn toolbar(&self) -> Option<(usize, Toolbar)> {
         let selection = &self.selection;
         let at_rest = matches!(
             self.drag,
-            Drag::Idle | Drag::Press(_) | Drag::Create { started: false, .. }
+            Drag::Idle | Drag::Press(_) | Drag::Draw | Drag::Create { started: false, .. }
         );
         if selection.is_empty() || !at_rest {
             return None;
@@ -215,7 +309,7 @@ impl Session {
         let screen = &self.screens[index];
         Some((
             index,
-            Toolbar::place(selection, &screen.shot.rect, screen.scale),
+            Toolbar::place(selection, &screen.shot.rect, screen.scale, self.drawing),
         ))
     }
 
@@ -246,8 +340,7 @@ impl Session {
             toolbar: self
                 .toolbar()
                 .map_or(Rect::default(), |(_, toolbar)| toolbar.zone()),
-            hover: self.hover,
-            pressed: self.pressed(),
+            tools: self.toolbar_state(),
         }
     }
 
@@ -259,6 +352,9 @@ impl Session {
             if toolbar.frame.contains(point) {
                 return Target::Toolbar;
             }
+        }
+        if self.drawing {
+            return Target::Ink;
         }
         Target::Selection(selection::hit_test(&self.selection, point, px(GRIP, scale)))
     }
@@ -288,6 +384,13 @@ impl Session {
                 anchor: point,
                 started: self.selection.is_empty(),
             },
+            Target::Ink => {
+                let colour = PEN_COLOURS[self.pen.colour].0;
+                let width = PEN_WIDTHS[self.pen.width].0 * scale;
+                let area = self.ink.begin(point, width, colour);
+                self.inked = self.inked.union(&area);
+                Drag::Draw
+            }
         };
     }
 
@@ -318,33 +421,81 @@ impl Session {
                     .intersect(&self.desktop);
             }
             Drag::Press(_) => {}
+            Drag::Draw => {
+                let area = self.ink.extend(point);
+                self.inked = self.inked.union(&area);
+            }
         }
     }
 
-    /// Ends the drag at the release point; returns the button to act on, if a
-    /// toolbar button was pressed and released over it.
+    /// Ends the drag at the release point. A toolbar button pressed and
+    /// released over it either changes the drawing settings here or is
+    /// returned for the caller to act on.
     fn release(&mut self, at: Option<((i32, i32), f32)>) -> Option<Button> {
         if let Some((point, scale)) = at {
             self.drag_to(point, scale);
         }
-        let drag = std::mem::replace(&mut self.drag, Drag::Idle);
+        let drag = self.end_drag();
         let (point, scale) = at?;
         self.hover = self.hovered(point, scale);
         match drag {
-            Drag::Press(button) if self.hover == Some(button) => Some(button),
+            Drag::Press(button) if self.hover == Some(button) => {
+                if !self.choose(button) {
+                    return Some(button);
+                }
+                // The toolbar may have grown or shrunk under the mouse.
+                self.hover = self.hovered(point, scale);
+                None
+            }
             _ => None,
         }
     }
 
+    /// Stops the drag where it is and returns what it was.
+    fn end_drag(&mut self) -> Drag {
+        let drag = std::mem::replace(&mut self.drag, Drag::Idle);
+        if drag == Drag::Draw {
+            self.ink.finish(&self.selection);
+        }
+        drag
+    }
+
+    /// Applies a drawing setting from the toolbar; false for other buttons.
+    fn choose(&mut self, button: Button) -> bool {
+        match button {
+            Button::Draw => self.drawing = !self.drawing,
+            Button::Colour(i) => self.pen.colour = i,
+            Button::Width(i) => self.pen.width = i,
+            _ => return false,
+        }
+        PEN.set(self.pen);
+        true
+    }
+
+    /// Takes back the latest stroke, or with `redo` brings back the stroke
+    /// taken back last. Not while a stroke is being drawn.
+    fn undo(&mut self, redo: bool) {
+        if self.drag == Drag::Draw {
+            return;
+        }
+        let area = if redo {
+            self.ink.redo()
+        } else {
+            self.ink.undo()
+        };
+        self.inked = self.inked.union(&area);
+    }
+
     fn cursor(&self, point: (i32, i32), scale: f32) -> PCWSTR {
         let hit = match self.drag {
-            Drag::Create { .. } => return IDC_CROSS,
+            Drag::Create { .. } | Drag::Draw => return IDC_CROSS,
             Drag::Move { .. } => return IDC_SIZEALL,
             Drag::Resize { edges, .. } => Hit::Edges(edges),
             Drag::Press(_) => return IDC_HAND,
             Drag::Idle => match self.target(point, scale) {
                 Target::Button(_) => return IDC_HAND,
                 Target::Toolbar => return IDC_ARROW,
+                Target::Ink => return IDC_CROSS,
                 Target::Selection(hit) => hit,
             },
         };
@@ -374,7 +525,8 @@ impl Session {
             .toolbar()
             .filter(|&(at, _)| at == index)
             .map(|(_, toolbar)| toolbar);
-        let (hover, pressed) = (self.hover, self.pressed());
+        let state = self.toolbar_state();
+        let ink = &self.ink;
         let screen = &mut self.screens[index];
         let origin = screen.shot.rect;
         let bounds = Rect {
@@ -412,6 +564,7 @@ impl Session {
         blit(back.dc, &area, screen.shot.dim.dc);
         blit(back.dc, &visible, screen.shot.bright.dc);
         gdi_flush();
+        ink.draw(&mut canvas(back, visible), (origin.left, origin.top));
         draw_frame(
             &mut canvas(back, area),
             &selection.relative_to(&origin),
@@ -423,7 +576,7 @@ impl Session {
         }
         if let Some(toolbar) = toolbar {
             let toolbar = toolbar.relative_to(&origin);
-            draw_toolbar(back, fonts, &toolbar, hover, pressed, &bounds, area);
+            draw_toolbar(back, fonts, &toolbar, state, &bounds, area);
         }
         // SAFETY: the back DC is ours; the stock font needs no cleanup.
         unsafe { SelectObject(back.dc, GetStockObject(DEFAULT_GUI_FONT)) };
@@ -526,6 +679,10 @@ pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
         selection: Rect::default(),
         drag: Drag::Idle,
         hover: None,
+        drawing: false,
+        pen: PEN.get(),
+        ink: Ink::default(),
+        inked: Rect::default(),
     }));
     // SAFETY: the windows were created above on this thread.
     unsafe {
@@ -566,15 +723,17 @@ fn update<R>(change: impl FnOnce(&mut Session) -> R) -> Option<R> {
         let result = change(session);
         let after = session.parts();
         let mut areas = Vec::new();
+        let inked = std::mem::take(&mut session.inked);
+        if !inked.is_empty() {
+            areas.push(inked);
+        }
         if before.frame != after.frame {
             areas.push(before.frame.union(&after.frame));
         }
         if (before.label, before.size) != (after.label, after.size) {
             areas.push(before.label.union(&after.label));
         }
-        if (before.toolbar, before.hover, before.pressed)
-            != (after.toolbar, after.hover, after.pressed)
-        {
+        if (before.toolbar, before.tools) != (after.toolbar, after.tools) {
             areas.push(before.toolbar.union(&after.toolbar));
         }
         let mut dirty = Vec::new();
@@ -650,8 +809,9 @@ fn on_release(window: HWND, lparam: LPARAM) {
     match action {
         Some(Button::Copy) => copy(),
         Some(Button::Save) => save(window),
+        Some(Button::Pin) => pin(),
         Some(Button::Close) => close(),
-        None => set_cursor(),
+        _ => set_cursor(),
     }
 }
 
@@ -659,19 +819,39 @@ fn on_release(window: HWND, lparam: LPARAM) {
 fn on_key(window: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
     let repeat = (lparam >> 30) & 1 != 0;
     // SAFETY: reads this thread's keyboard state.
-    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+    let (ctrl, shift) = unsafe {
+        (
+            GetKeyState(VK_CONTROL as i32) < 0,
+            GetKeyState(VK_SHIFT as i32) < 0,
+        )
+    };
     match wparam as u16 {
         VK_ESCAPE => close(),
         VK_RETURN if !repeat => copy(),
         key if ctrl && !repeat && key == u16::from(b'C') => copy(),
         key if ctrl && !repeat && key == u16::from(b'S') => save(window),
+        key if ctrl && key == u16::from(b'Z') => {
+            update(|session| session.undo(shift));
+        }
+        key if ctrl && key == u16::from(b'Y') => {
+            update(|session| session.undo(true));
+        }
         _ => return false,
     }
     true
 }
 
-/// The selection as an image, when there is one and no drag is going on.
-fn finished_image() -> Option<(HWND, Image)> {
+/// The selection as an image with the ink on it, ready to copy, save or pin.
+struct Finished {
+    owner: HWND,
+    selection: Rect,
+    /// DPI scale of the monitor holding the selection's top-left corner.
+    scale: f32,
+    image: Image,
+}
+
+/// The finished selection, when there is one and no drag is going on.
+fn finished() -> Option<Finished> {
     SESSION.with_borrow(|session| {
         let session = session.as_ref()?;
         if session.drag != Drag::Idle {
@@ -685,13 +865,32 @@ fn finished_image() -> Option<(HWND, Image)> {
                 pixels: screen.shot.bright.pixels(),
             })
             .collect();
-        Some((session.owner, compose(&session.selection, &sources)?))
+        let selection = session.selection;
+        let mut image = compose(&selection, &sources)?;
+        let (width, height) = (image.width as i32, image.height as i32);
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        session.ink.draw(
+            &mut Canvas::new(&mut image.pixels, width, height, whole),
+            (selection.left, selection.top),
+        );
+        let corner = session.screen_for((selection.left, selection.top));
+        Some(Finished {
+            owner: session.owner,
+            selection,
+            scale: session.screens[corner].scale,
+            image,
+        })
     })
 }
 
 /// Copies the selection to the clipboard and closes the overlay.
 fn copy() {
-    let Some((owner, image)) = finished_image() else {
+    let Some(Finished { owner, image, .. }) = finished() else {
         return;
     };
     close();
@@ -707,7 +906,7 @@ fn copy() {
 /// Asks where to save the selection; on OK closes the overlay and writes the
 /// PNG in the background, on Cancel returns to the selection.
 fn save(window: HWND) {
-    let Some((owner, image)) = finished_image() else {
+    let Some(Finished { owner, image, .. }) = finished() else {
         return;
     };
     // The dialog goes on the monitor with the toolbar.
@@ -748,6 +947,23 @@ fn save(window: HWND) {
     };
     close();
     save::save_in_background(owner, path, image);
+}
+
+/// Pins the selection to the screen where it is and closes the overlay.
+fn pin() {
+    let Some(Finished {
+        selection,
+        scale,
+        image,
+        ..
+    }) = finished()
+    else {
+        return;
+    };
+    // Shown and focused while the overlay still holds the foreground, so the
+    // pin may take it over and Esc reaches it straight away.
+    pin::open(image, (selection.left, selection.top), scale);
+    close();
 }
 
 fn paint(window: HWND) {
@@ -944,12 +1160,91 @@ fn draw_label(
     draw_text(back.dc, fonts.small, &text, &pill, TEXT);
 }
 
+/// The background of a toolbar button, when it has one.
+fn button_fill(button: Button, state: ToolbarState) -> Option<u32> {
+    let close = button == Button::Close;
+    if state.pressed == Some(button) {
+        return Some(if close { CLOSE_PRESSED } else { BUTTON_PRESSED });
+    }
+    let hover = state.hover == Some(button);
+    match button {
+        Button::Draw if state.drawing => Some(if hover { ACTIVE_HOVER } else { ACTIVE }),
+        Button::Width(i) if i == state.pen.width => {
+            Some(if hover { SELECTED_HOVER } else { SELECTED })
+        }
+        _ if hover => Some(if close { CLOSE_HOVER } else { BUTTON_HOVER }),
+        _ => None,
+    }
+}
+
+/// A circle `diameter` pixels across, centred in `rect`.
+fn circle(rect: &Rect, diameter: i32) -> Rect {
+    let left = (rect.left + rect.right - diameter) / 2;
+    let top = (rect.top + rect.bottom - diameter) / 2;
+    Rect {
+        left,
+        top,
+        right: left + diameter,
+        bottom: top + diameter,
+    }
+}
+
+fn fill_circle(canvas: &mut Canvas, rect: &Rect, diameter: i32, colour: u32) {
+    canvas.fill_rounded(circle(rect, diameter), diameter as f32 / 2.0, colour);
+}
+
+/// The dots and bars on the pencil, colour and width buttons.
+fn draw_pen_marks(
+    canvas: &mut Canvas,
+    button: Button,
+    rect: &Rect,
+    background: u32,
+    state: ToolbarState,
+    scale: f32,
+) {
+    let edge = px(1.0, scale).max(1);
+    match button {
+        Button::Colour(i) => {
+            let size = px(SWATCH_SIZE, scale);
+            if i == state.pen.colour {
+                let gap = px(SWATCH_GAP, scale).max(1);
+                let ring = px(SWATCH_RING, scale).max(1);
+                fill_circle(canvas, rect, size + 2 * (gap + ring), TEXT);
+                fill_circle(canvas, rect, size + 2 * gap, background);
+            } else {
+                fill_circle(canvas, rect, size + 2 * edge, SWATCH_EDGE);
+            }
+            fill_circle(canvas, rect, size, PEN_COLOURS[i].0);
+        }
+        Button::Width(i) => fill_circle(canvas, rect, px(PEN_WIDTHS[i].2, scale).max(2), TEXT),
+        Button::Draw => {
+            let width = px(PEN_BAR_WIDTH, scale);
+            let height = px(PEN_BAR_HEIGHT, scale).max(2);
+            let left = (rect.left + rect.right - width) / 2;
+            let bottom = rect.bottom - px(PEN_BAR_BOTTOM, scale);
+            let bar = Rect {
+                left,
+                top: bottom - height,
+                right: left + width,
+                bottom,
+            };
+            let outline = bar.inflate(edge);
+            canvas.fill_rounded(outline, outline.height() as f32 / 2.0, SWATCH_EDGE);
+            canvas.fill_rounded(
+                bar,
+                bar.height() as f32 / 2.0,
+                PEN_COLOURS[state.pen.colour].0,
+            );
+        }
+        _ => {}
+    }
+}
+
 fn draw_toolbar(
     back: &mut Surface,
     fonts: &Fonts,
     toolbar: &Toolbar,
-    hover: Option<Button>,
-    pressed: Option<Button>,
+    state: ToolbarState,
     monitor: &Rect,
     area: Rect,
 ) {
@@ -958,6 +1253,11 @@ fn draw_toolbar(
     let edge = px(1.0, scale).max(1);
     let panel_radius = px(PANEL_RADIUS, scale) as f32;
     let button_radius = px(BUTTON_RADIUS, scale) as f32;
+    let shown = || {
+        Button::ALL
+            .into_iter()
+            .filter(|&button| !toolbar.rect(button).is_empty())
+    };
     gdi_flush();
     {
         let mut canvas = canvas(back, area);
@@ -967,21 +1267,24 @@ fn draw_toolbar(
             panel_radius - edge as f32,
             PANEL,
         );
-        for button in Button::ALL {
-            let close = button == Button::Close;
-            let fill = if pressed == Some(button) {
-                if close { CLOSE_PRESSED } else { BUTTON_PRESSED }
-            } else if hover == Some(button) {
-                if close { CLOSE_HOVER } else { BUTTON_HOVER }
-            } else {
-                continue;
-            };
-            canvas.fill_rounded(toolbar.rect(button), button_radius, fill);
+        for line in toolbar.separators {
+            canvas.fill_rect(line, PANEL_EDGE);
+        }
+        for button in shown() {
+            let rect = toolbar.rect(button);
+            let fill = button_fill(button, state);
+            if let Some(fill) = fill {
+                canvas.fill_rounded(rect, button_radius, fill);
+            }
+            let background = fill.unwrap_or(PANEL);
+            draw_pen_marks(&mut canvas, button, &rect, background, state, scale);
         }
     }
     let icon_width = px(ICON_SIZE, scale);
-    for button in Button::ALL {
-        let (glyph, label, _) = face(button);
+    for button in shown() {
+        let Some((glyph, label)) = face(button) else {
+            continue;
+        };
         let rect = toolbar.rect(button);
         let label: Vec<u16> = label.encode_utf16().collect();
         let label_width = if label.is_empty() {
@@ -990,10 +1293,17 @@ fn draw_toolbar(
             px(ICON_GAP, scale) + text_width(dc, fonts.text, &label)
         };
         let left = (rect.left + rect.right - icon_width - label_width) / 2;
+        // The pencil sits a little higher, clear of the pen colour bar.
+        let lift = if button == Button::Draw {
+            px(PEN_BAR_HEIGHT + PEN_BAR_BOTTOM, scale) / 2
+        } else {
+            0
+        };
         let icon = Rect {
             left,
             right: left + icon_width,
-            ..rect
+            top: rect.top - lift,
+            bottom: rect.bottom - lift,
         };
         draw_text(dc, fonts.icons, &[glyph], &icon, TEXT);
         if !label.is_empty() {
@@ -1005,8 +1315,8 @@ fn draw_toolbar(
             draw_text(dc, fonts.text, &label, &text, TEXT);
         }
     }
-    if let Some(button) = hover.filter(|_| pressed.is_none()) {
-        let tip: Vec<u16> = face(button).2.encode_utf16().collect();
+    if let Some(button) = state.hover.filter(|_| state.pressed.is_none()) {
+        let tip: Vec<u16> = tip(button).encode_utf16().collect();
         let rect = toolbar.tip_rect(button, text_width(dc, fonts.small, &tip), monitor);
         gdi_flush();
         {
@@ -1050,7 +1360,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_CAPTURECHANGED => {
             // Capture taken away mid-drag (e.g. by a system dialog): stop there.
-            update(|session| session.drag = Drag::Idle);
+            update(|session| session.end_drag());
             return 0;
         }
         WM_RBUTTONUP => {

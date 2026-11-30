@@ -8,7 +8,9 @@ mod capture;
 mod clipboard;
 mod draw;
 mod geometry;
+mod ink;
 mod overlay;
+mod pin;
 mod save;
 mod selection;
 mod tray;
@@ -168,6 +170,7 @@ unsafe extern "system" fn window_proc(
         },
         WM_DESTROY => {
             overlay::close();
+            pin::close_all();
             tray::remove(window);
             // SAFETY: unregistering our own hotkey and ending our own loop.
             unsafe {
@@ -218,6 +221,7 @@ fn main() {
         return;
     }
     overlay::register_class();
+    pin::register_class();
     let class = wide(CLASS_NAME);
     // SAFETY: registers a class and creates a message-only window on this thread.
     let window = unsafe {
