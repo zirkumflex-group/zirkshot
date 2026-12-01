@@ -93,6 +93,10 @@ pub fn open(image: Image, at: (i32, i32), scale: f32) {
     }
 }
 
+pub fn any_open() -> bool {
+    PINS.with_borrow(|pins| !pins.is_empty())
+}
+
 pub fn close_all() {
     let windows: Vec<HWND> = PINS.with_borrow(|pins| pins.iter().map(|pin| pin.window).collect());
     for window in windows {

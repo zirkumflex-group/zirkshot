@@ -9,6 +9,32 @@ with a few MB of memory and shows the frozen screen in well under 100 ms.
 Early. Capture, selection, freehand drawing, copy, save and pinning work; more
 annotation tools, settings and uploads to Zirkumflex Files are planned.
 
+## Install
+
+Download `zirkshot.exe` from the
+[latest release](https://github.com/zirkumflex-group/zirkshot/releases/latest)
+and run it. It offers to install itself for your Windows account, without
+administrator rights: it goes to `%LOCALAPPDATA%\Programs\Zirkshot`, gets a
+Start menu entry and an entry in Installed apps, and starts with Windows
+(untick **Start with Windows** in the tray menu to stop that). Choose No to run
+it from where it is. The exe is not code-signed, so SmartScreen may warn the
+first time: **More info → Run anyway**.
+
+Uninstall it from Settings → Apps → Installed apps. That closes Zirkshot and
+removes the program, its shortcut and its login entry.
+
+## Updates
+
+Every push to `main` that changes more than Markdown publishes a release,
+`v{version}-build.{N}`, with `zirkshot.exe` and `SHA256SUMS.txt`
+(`.github/workflows/release.yml`). Zirkshot checks for a newer build 30 seconds
+after it starts and then every six hours, in a short-lived
+`zirkshot.exe --update-check` process. It downloads the new exe, checks it
+against `SHA256SUMS.txt`, puts it in place of the running one and restarts into
+it once no capture or pin is open. The checksum catches a broken download, not
+a tampered release, since the builds are not signed. Builds made locally with
+`cargo` have no build number and never install or update themselves.
+
 ## Use
 
 Zirkshot sits in the tray. Press PrintScreen (Ctrl+PrintScreen when another
@@ -37,4 +63,7 @@ cargo run
 
 The icon is drawn by `assets/icon/make_icon.py` (needs Pillow), which writes
 `zirkshot.ico` and SVG copies next to it; `build.rs` embeds the .ico in the
-executable.
+executable. `.cargo/config.toml` links the C runtime statically, so the exe
+needs no Visual C++ redistributable. The release workflow sets
+`ZIRKSHOT_BUILD` to its run number; `cargo test -- --ignored` also runs a test
+that reads a real GitHub release.

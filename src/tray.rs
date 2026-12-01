@@ -15,6 +15,7 @@ const ICON_ID: u32 = 1;
 const APP_ICON: u16 = 1;
 pub const COMMAND_CAPTURE: usize = 1;
 pub const COMMAND_QUIT: usize = 2;
+pub const COMMAND_START_WITH_WINDOWS: usize = 3;
 
 /// Copies `text` into a fixed-size UTF-16 field, truncated and zero-terminated.
 fn copy_into(target: &mut [u16], text: &str) {
@@ -81,11 +82,22 @@ pub fn notify(window: HWND, title: &str, text: &str) {
 }
 
 /// Shows the menu at the mouse position and returns the chosen command.
-pub fn show_menu(window: HWND) -> Option<usize> {
+/// `version` heads the menu; `start_with_windows` ticks that item.
+pub fn show_menu(window: HWND, version: &str, start_with_windows: bool) -> Option<usize> {
+    let title = format!("Zirkshot {version}");
+    let tick = if start_with_windows { MF_CHECKED } else { 0 };
     // SAFETY: the menu is created, shown and destroyed here; `window` is ours.
     unsafe {
         let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&title).as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, COMMAND_CAPTURE, wide("Capture").as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | tick,
+            COMMAND_START_WITH_WINDOWS,
+            wide("Start with Windows").as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, COMMAND_QUIT, wide("Quit").as_ptr());
         let mut point = POINT { x: 0, y: 0 };
