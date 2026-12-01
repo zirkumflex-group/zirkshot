@@ -4,7 +4,7 @@
 //! the screen content it was drawn over when the selection is moved or
 //! resized. Only the part inside the selection is shown and exported.
 
-use crate::draw::Canvas;
+use crate::draw::{Canvas, line_area, polyline_area};
 use crate::geometry::Rect;
 
 /// Pen widths in DIPs that the mouse wheel steps through, thinnest first.
@@ -39,15 +39,8 @@ struct Stroke {
 }
 
 impl Stroke {
-    /// The pixels a line from `a` to `b` in this width can touch.
-    fn reach(&self, a: (i32, i32), b: (i32, i32)) -> Rect {
-        Rect::from_points(a, b).inflate((self.width / 2.0).ceil() as i32 + 2)
-    }
-
     fn bounds(&self) -> Rect {
-        self.points.iter().fold(Rect::default(), |all, &point| {
-            all.union(&self.reach(point, point))
-        })
+        polyline_area(&self.points, self.width)
     }
 }
 
@@ -56,35 +49,45 @@ pub struct Ink {
     strokes: Vec<Stroke>,
     /// Undone strokes, the most recent last; cleared when a new stroke is kept.
     undone: Vec<Stroke>,
+    /// Where the ink changed since `take_changed` was last called.
+    changed: Rect,
 }
 
 impl Ink {
-    /// Starts a stroke at `point`; returns the area to repaint.
-    pub fn begin(&mut self, point: (i32, i32), width: f32, colour: u32) -> Rect {
+    /// The area to repaint for the changes since the last call.
+    pub fn take_changed(&mut self) -> Rect {
+        std::mem::take(&mut self.changed)
+    }
+
+    fn mark(&mut self, area: Rect) {
+        self.changed = self.changed.union(&area);
+    }
+
+    /// Starts a stroke at `point`.
+    pub fn begin(&mut self, point: (i32, i32), width: f32, colour: u32) {
         let stroke = Stroke {
             points: vec![point],
             width,
             colour,
         };
-        let area = stroke.bounds();
+        self.mark(stroke.bounds());
         self.strokes.push(stroke);
-        area
     }
 
-    /// Continues the stroke started last to `point`; returns the area to
-    /// repaint, empty when the point is where the stroke already ends.
-    pub fn extend(&mut self, point: (i32, i32)) -> Rect {
+    /// Continues the stroke started last to `point`.
+    pub fn extend(&mut self, point: (i32, i32)) {
         let Some(stroke) = self.strokes.last_mut() else {
-            return Rect::default();
+            return;
         };
         let Some(&last) = stroke.points.last() else {
-            return Rect::default();
+            return;
         };
         if last == point {
-            return Rect::default();
+            return;
         }
         stroke.points.push(point);
-        stroke.reach(last, point)
+        let area = line_area(last, point, stroke.width);
+        self.mark(area);
     }
 
     /// Ends the stroke started last. It is kept, and replaces whatever could
@@ -101,24 +104,20 @@ impl Ink {
         }
     }
 
-    /// Removes the latest stroke; returns the area to repaint.
-    pub fn undo(&mut self) -> Rect {
-        let Some(stroke) = self.strokes.pop() else {
-            return Rect::default();
-        };
-        let area = stroke.bounds();
-        self.undone.push(stroke);
-        area
+    /// Removes the latest stroke.
+    pub fn undo(&mut self) {
+        if let Some(stroke) = self.strokes.pop() {
+            self.mark(stroke.bounds());
+            self.undone.push(stroke);
+        }
     }
 
-    /// Brings back the stroke undone last; returns the area to repaint.
-    pub fn redo(&mut self) -> Rect {
-        let Some(stroke) = self.undone.pop() else {
-            return Rect::default();
-        };
-        let area = stroke.bounds();
-        self.strokes.push(stroke);
-        area
+    /// Brings back the stroke undone last.
+    pub fn redo(&mut self) {
+        if let Some(stroke) = self.undone.pop() {
+            self.mark(stroke.bounds());
+            self.strokes.push(stroke);
+        }
     }
 
     /// Draws every stroke onto `canvas`, whose top-left pixel is at `origin`

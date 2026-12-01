@@ -1,13 +1,17 @@
 //! The pen cursor shows the pen's width where the next stroke will go: a ring
 //! as wide as the pen, or for thin pens a dot as wide as the pen.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use windows_sys::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BITMAPINFO, BITMAPV5HEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HCURSOR, ICONINFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, DestroyCursor, GetCursor, HCURSOR, ICONINFO, IDC_ARROW, IDC_CROSS,
+    LoadCursorW, SetCursor,
+};
 
 // In DIPs.
 /// The white lines and the dark edge on each side of them, so the cursor
@@ -22,6 +26,53 @@ const CENTRE_FROM: f32 = 12.0;
 const TICK_GAP: f32 = 2.0;
 const TICK_LENGTH: f32 = 4.0;
 const EDGE_OPACITY: f32 = 0.6;
+
+thread_local! {
+    /// The pen cursor last shown, with the pen width in pixels and the DPI
+    /// scale it was made for; freed by `free_pen`.
+    static PEN: Cell<Option<((f32, f32), HCURSOR)>> = const { Cell::new(None) };
+}
+
+/// Shows the cursor for a pen `diameter` pixels wide on a monitor with DPI
+/// `scale`, made again only when the width or the scale changes.
+pub fn show_pen(diameter: f32, scale: f32) {
+    let previous = PEN.get();
+    if let Some((made_for, cursor)) = previous
+        && made_for == (diameter, scale)
+    {
+        // SAFETY: our own cursor, alive until `free_pen`.
+        unsafe { SetCursor(cursor) };
+        return;
+    }
+    let cursor = pen(diameter, scale);
+    if cursor.is_null() {
+        // SAFETY: loading a shared system cursor; it is never freed.
+        unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_CROSS)) };
+        return;
+    }
+    PEN.set(Some(((diameter, scale), cursor)));
+    // SAFETY: the new cursor is shown before the one it replaces is freed.
+    unsafe {
+        SetCursor(cursor);
+        if let Some((_, old)) = previous {
+            DestroyCursor(old);
+        }
+    }
+}
+
+/// Frees the pen cursor, putting the arrow back first if it is showing.
+pub fn free_pen() {
+    let Some((_, cursor)) = PEN.take() else {
+        return;
+    };
+    // SAFETY: our own cursor; it is swapped out first if it is still shown.
+    unsafe {
+        if GetCursor() == cursor {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+        }
+        DestroyCursor(cursor);
+    }
+}
 
 /// A square cursor image: straight-alpha ARGB pixels, top row first.
 struct Bitmap {
@@ -89,7 +140,7 @@ fn draw(diameter: f32, scale: f32) -> Bitmap {
 
 /// The cursor for a pen `diameter` pixels wide on a monitor with DPI `scale`;
 /// null when it cannot be made. Free it with `DestroyCursor`.
-pub fn pen(diameter: f32, scale: f32) -> HCURSOR {
+fn pen(diameter: f32, scale: f32) -> HCURSOR {
     let Bitmap {
         size,
         hotspot,

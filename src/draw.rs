@@ -79,20 +79,10 @@ impl<'a> Canvas<'a> {
             return;
         };
         let radius = width.max(1.0) / 2.0;
-        let reach = radius.ceil() as i32 + 1;
         let local = |(x, y): (i32, i32)| (x - origin.0, y - origin.1);
-        // The pixels a segment from `a` to `b` can touch.
-        let around = |a: (i32, i32), b: (i32, i32)| Rect {
-            left: a.0.min(b.0) - reach,
-            top: a.1.min(b.1) - reach,
-            right: a.0.max(b.0) + 1 + reach,
-            bottom: a.1.max(b.1) + 1 + reach,
-        };
-        let bounds = points.iter().fold(Rect::default(), |all, &point| {
-            let point = local(point);
-            all.union(&around(point, point))
-        });
-        let area = bounds.intersect(&self.clip);
+        let area = polyline_area(points, width)
+            .offset(-origin.0, -origin.1)
+            .intersect(&self.clip);
         if area.is_empty() {
             return;
         }
@@ -105,7 +95,7 @@ impl<'a> Canvas<'a> {
             .chain((points.len() == 1).then_some((first, first)));
         for (a, b) in segments {
             let (a, b) = (local(a), local(b));
-            let part = around(a, b).intersect(&area);
+            let part = line_area(a, b, width).intersect(&area);
             if part.is_empty() {
                 continue;
             }
@@ -143,6 +133,19 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+}
+
+/// The pixels a line `width` pixels wide from `a` to `b` can touch when
+/// `Canvas::polyline` draws it.
+pub fn line_area(a: (i32, i32), b: (i32, i32), width: f32) -> Rect {
+    Rect::from_points(a, b).inflate((width.max(1.0) / 2.0).ceil() as i32 + 2)
+}
+
+/// The pixels a line `width` pixels wide through `points` can touch.
+pub fn polyline_area(points: &[(i32, i32)], width: f32) -> Rect {
+    points.iter().fold(Rect::default(), |all, &point| {
+        all.union(&line_area(point, point, width))
+    })
 }
 
 /// `over` laid on `under` with the given opacity (0 to 1).

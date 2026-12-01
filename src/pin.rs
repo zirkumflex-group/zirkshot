@@ -4,17 +4,17 @@
 
 use std::cell::RefCell;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::capture::bitmap_info;
 use crate::draw::colorref;
 use crate::geometry::{Image, Rect};
 use crate::selection::px;
-use crate::wide;
+use crate::{disable_transitions, wide};
 
 const CLASS_NAME: &str = "ZirkshotPin";
 /// The frame around the image, as 0xRRGGBB and in DIPs.
@@ -39,7 +39,6 @@ pub fn register_class() {
             style: CS_DROPSHADOW,
             lpfnWndProc: Some(window_proc),
             hInstance: GetModuleHandleW(std::ptr::null()),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL),
             lpszClassName: class.as_ptr(),
             ..std::mem::zeroed()
         };
@@ -83,17 +82,11 @@ pub fn open(image: Image, at: (i32, i32), scale: f32) {
             border,
         })
     });
+    // No fade-in: the pin replaces the overlay showing the same pixels.
+    disable_transitions(window);
     // SAFETY: our own window, created above; no borrow of PINS is held while
     // these calls send messages to it.
     unsafe {
-        // No fade-in: the pin replaces the overlay showing the same pixels.
-        let disabled: i32 = 1;
-        DwmSetWindowAttribute(
-            window,
-            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-            &disabled as *const i32 as *const _,
-            size_of::<i32>() as u32,
-        );
         ShowWindow(window, SW_SHOW);
         UpdateWindow(window);
         SetForegroundWindow(window);
@@ -112,54 +105,16 @@ pub fn close_all() {
 fn draw(dc: HDC, pin: &Pin) {
     let (width, height) = (pin.image.width as i32, pin.image.height as i32);
     let border = pin.border;
-    let (outer_width, outer_height) = (width + 2 * border, height + 2 * border);
-    let sides = [
-        Rect {
-            left: 0,
-            top: 0,
-            right: outer_width,
-            bottom: border,
-        },
-        Rect {
-            left: 0,
-            top: border + height,
-            right: outer_width,
-            bottom: outer_height,
-        },
-        Rect {
-            left: 0,
-            top: border,
-            right: border,
-            bottom: border + height,
-        },
-        Rect {
-            left: border + width,
-            top: border,
-            right: outer_width,
-            bottom: border + height,
-        },
-    ];
+    let inside = Rect::from_points((0, 0), (width, height)).offset(border, border);
+    let info = bitmap_info(width, height);
     // SAFETY: `info` describes `pin.image.pixels` exactly (32-bit top-down
     // rows of `width` pixels); the brush is ours and deleted after use.
     unsafe {
         let brush = CreateSolidBrush(colorref(BORDER_COLOUR));
-        for side in sides {
-            let side = RECT {
-                left: side.left,
-                top: side.top,
-                right: side.right,
-                bottom: side.bottom,
-            };
-            FillRect(dc, &side, brush);
+        for side in inside.outline(border) {
+            FillRect(dc, &side.to_win32(), brush);
         }
         DeleteObject(brush);
-        let mut info: BITMAPINFO = std::mem::zeroed();
-        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height; // top-down
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
         StretchDIBits(
             dc,
             border,

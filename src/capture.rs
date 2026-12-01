@@ -92,13 +92,21 @@ fn monitor_rects() -> Vec<Rect> {
     rects
 }
 
-fn create_bitmap(width: i32, height: i32) -> Option<(HBITMAP, *mut u32)> {
+/// Describes `width` by `height` pixels of 32 bits, top row first.
+pub fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    // SAFETY: BITMAPINFO is plain data; zero is a valid starting value.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     info.bmiHeader.biWidth = width;
     info.bmiHeader.biHeight = -height; // top-down
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    info
+}
+
+fn create_bitmap(width: i32, height: i32) -> Option<(HBITMAP, *mut u32)> {
+    let info = bitmap_info(width, height);
     let mut bits: *mut c_void = std::ptr::null_mut();
     // SAFETY: `info` describes a 32-bit top-down bitmap; GDI allocates the pixels.
     let bitmap = unsafe {

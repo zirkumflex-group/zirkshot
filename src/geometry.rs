@@ -1,6 +1,8 @@
 //! Rectangles in physical pixels of the virtual desktop, and composing a
 //! selection that may span several monitors into one image.
 
+use windows_sys::Win32::Foundation::RECT;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub left: i32,
@@ -85,6 +87,41 @@ impl Rect {
             top: self.top - origin.top,
             right: self.right - origin.left,
             bottom: self.bottom - origin.top,
+        }
+    }
+
+    /// The top, bottom, left and right sides of a band `width` pixels wide
+    /// just outside this rectangle; they do not overlap.
+    pub fn outline(&self, width: i32) -> [Rect; 4] {
+        let outer = self.inflate(width);
+        [
+            Rect {
+                bottom: self.top,
+                ..outer
+            },
+            Rect {
+                top: self.bottom,
+                ..outer
+            },
+            Rect {
+                left: outer.left,
+                right: self.left,
+                ..*self
+            },
+            Rect {
+                left: self.right,
+                right: outer.right,
+                ..*self
+            },
+        ]
+    }
+
+    pub fn to_win32(self) -> RECT {
+        RECT {
+            left: self.left,
+            top: self.top,
+            right: self.right,
+            bottom: self.bottom,
         }
     }
 }
@@ -197,6 +234,20 @@ mod tests {
         let stride = (w * 3).div_ceil(4) * 4;
         let at = DIB_HEADER_LEN + (h - 1 - y) * stride + x * 3;
         dib[at..at + 3].try_into().unwrap()
+    }
+
+    #[test]
+    fn outline_surrounds_the_rectangle_without_overlap() {
+        let sides = rect(2, 2, 12, 7).outline(2);
+        assert_eq!(
+            sides,
+            [
+                rect(0, 0, 14, 2),
+                rect(0, 7, 14, 9),
+                rect(0, 2, 2, 7),
+                rect(12, 2, 14, 7),
+            ]
+        );
     }
 
     #[test]

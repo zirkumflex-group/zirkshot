@@ -161,16 +161,10 @@ impl Button {
 
     /// Position in `ALL`.
     fn index(self) -> usize {
-        let actions = 1 + COLOURS + WIDTHS;
-        match self {
-            Button::Draw => 0,
-            Button::Colour(i) => 1 + i,
-            Button::Width(i) => 1 + COLOURS + i,
-            Button::Pin => actions,
-            Button::Copy => actions + 1,
-            Button::Save => actions + 2,
-            Button::Close => actions + 3,
-        }
+        Button::ALL
+            .iter()
+            .position(|&button| button == self)
+            .expect("every button is in ALL")
     }
 
     /// Pen colours and widths only show while drawing is on.
@@ -251,15 +245,6 @@ fn layout(scale: f32, expanded: bool) -> ([Rect; BUTTON_COUNT], [Rect; 2], i32) 
     (buttons, separators, x + padding)
 }
 
-/// `rect` moved by (dx, dy); an empty rectangle stays empty at the origin.
-fn shifted(rect: Rect, dx: i32, dy: i32) -> Rect {
-    if rect.is_empty() {
-        Rect::default()
-    } else {
-        rect.offset(dx, dy)
-    }
-}
-
 impl Toolbar {
     /// Centred under the selection; above it when `monitor` has no room
     /// below, and just inside its bottom edge when there is room neither below
@@ -269,11 +254,7 @@ impl Toolbar {
     /// as far as the monitor edge requires.
     pub fn place(selection: &Rect, monitor: &Rect, scale: f32, expanded: bool) -> Toolbar {
         let (buttons, separators, width) = layout(scale, expanded);
-        let collapsed_width = if expanded {
-            layout(scale, false).2
-        } else {
-            width
-        };
+        let collapsed_width = layout(scale, false).2;
         let height = 2 * px(BAR_PADDING, scale) + px(BUTTON_HEIGHT, scale);
         let (spacing, margin) = (px(SPACING, scale), px(MARGIN, scale));
         let centre = (selection.left + selection.right) / 2;
@@ -300,8 +281,8 @@ impl Toolbar {
                 right: left + width,
                 bottom: top + height,
             },
-            buttons: buttons.map(|button| shifted(button, left, top)),
-            separators: separators.map(|line| shifted(line, left, top)),
+            buttons: buttons.map(|button| button.offset(left, top)),
+            separators: separators.map(|line| line.offset(left, top)),
             scale,
         }
     }
@@ -316,10 +297,18 @@ impl Toolbar {
         self.scale
     }
 
-    pub fn button_at(&self, point: (i32, i32)) -> Option<Button> {
+    /// The buttons shown, in toolbar order, and where they are.
+    pub fn buttons(&self) -> impl Iterator<Item = (Button, Rect)> {
         Button::ALL
             .into_iter()
-            .find(|&button| self.rect(button).contains(point))
+            .zip(self.buttons)
+            .filter(|(_, rect)| !rect.is_empty())
+    }
+
+    pub fn button_at(&self, point: (i32, i32)) -> Option<Button> {
+        self.buttons()
+            .find(|(_, rect)| rect.contains(point))
+            .map(|(button, _)| button)
     }
 
     /// Everything the toolbar and its tooltip can cover.
@@ -364,11 +353,10 @@ impl Toolbar {
 
     /// The same toolbar relative to `origin`'s top-left corner.
     pub fn relative_to(&self, origin: &Rect) -> Toolbar {
-        let (dx, dy) = (-origin.left, -origin.top);
         Toolbar {
             frame: self.frame.relative_to(origin),
-            buttons: self.buttons.map(|button| shifted(button, dx, dy)),
-            separators: self.separators.map(|line| shifted(line, dx, dy)),
+            buttons: self.buttons.map(|button| button.relative_to(origin)),
+            separators: self.separators.map(|line| line.relative_to(origin)),
             scale: self.scale,
         }
     }
@@ -504,10 +492,7 @@ mod tests {
     #[test]
     fn tooltip_stays_inside_the_toolbar_zone_and_monitor() {
         let toolbar = Toolbar::place(&rect(0, 300, 40, 600), &MONITOR, 1.0, false);
-        for button in Button::ALL
-            .into_iter()
-            .filter(|&button| !toolbar.rect(button).is_empty())
-        {
+        for (button, _) in toolbar.buttons() {
             let tip = toolbar.tip_rect(button, 150, &MONITOR);
             assert_eq!(tip.union(&toolbar.zone()), toolbar.zone());
             assert!(tip.left >= 8);

@@ -17,8 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -34,7 +33,7 @@ use crate::draw::{Canvas, colorref};
 use crate::geometry::{Image, Rect, Source, compose};
 use crate::ink::{self, Ink};
 use crate::selection::{self, Button, COLOURS, Edges, Hit, Toolbar, WIDTHS, px};
-use crate::{clipboard, cursor, pin, save, tray, wide};
+use crate::{clipboard, cursor, disable_transitions, pin, save, tray, wide};
 
 const CLASS_NAME: &str = "ZirkshotOverlay";
 const AUTO_CLOSE_TIMER: usize = 1;
@@ -140,9 +139,6 @@ thread_local! {
             width: PEN_WIDTHS[1].0,
         })
     };
-    /// The ring cursor last shown, with the pen width in pixels and the DPI
-    /// scale it was made for; freed when the overlay closes.
-    static PEN_CURSOR: Cell<Option<((f32, f32), HCURSOR)>> = const { Cell::new(None) };
 }
 
 /// The cursor to show: a system one, or the ring for a pen this many pixels
@@ -260,8 +256,6 @@ struct Session {
     /// touchpads.
     wheel: i32,
     ink: Ink,
-    /// Where the ink changed since the last repaint was requested.
-    inked: Rect,
 }
 
 /// The areas a frame's decorations cover and what they show, to repaint
@@ -409,8 +403,7 @@ impl Session {
             Target::Ink => {
                 let colour = PEN_COLOURS[self.pen.colour].0;
                 let width = self.pen.width * scale;
-                let area = self.ink.begin(point, width, colour);
-                self.inked = self.inked.union(&area);
+                self.ink.begin(point, width, colour);
                 Drag::Draw
             }
         };
@@ -443,10 +436,7 @@ impl Session {
                     .intersect(&self.desktop);
             }
             Drag::Press(_) => {}
-            Drag::Draw => {
-                let area = self.ink.extend(point);
-                self.inked = self.inked.union(&area);
-            }
+            Drag::Draw => self.ink.extend(point),
         }
     }
 
@@ -525,12 +515,11 @@ impl Session {
         if self.drag == Drag::Draw {
             return;
         }
-        let area = if redo {
-            self.ink.redo()
+        if redo {
+            self.ink.redo();
         } else {
-            self.ink.undo()
-        };
-        self.inked = self.inked.union(&area);
+            self.ink.undo();
+        }
     }
 
     fn cursor(&self, point: (i32, i32), scale: f32) -> Pointer {
@@ -695,13 +684,7 @@ pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
                 std::ptr::null(),
             );
             // No fade-in: the first thing visible must be the frozen image.
-            let disabled: i32 = 1;
-            DwmSetWindowAttribute(
-                window,
-                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-                &disabled as *const i32 as *const _,
-                size_of::<i32>() as u32,
-            );
+            disable_transitions(window);
             (window, GetDpiForWindow(window))
         };
         screens.push(Screen {
@@ -732,7 +715,6 @@ pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
         pen: PEN.get(),
         wheel: 0,
         ink: Ink::default(),
-        inked: Rect::default(),
     }));
     // SAFETY: the windows were created above on this thread.
     unsafe {
@@ -762,7 +744,7 @@ pub fn close() {
         // SAFETY: these are our own windows.
         unsafe { DestroyWindow(screen.window) };
     }
-    free_pen_cursor();
+    cursor::free_pen();
 }
 
 /// Changes the session and repaints whatever the change affected. Never call
@@ -774,7 +756,7 @@ fn update<R>(change: impl FnOnce(&mut Session) -> R) -> Option<R> {
         let result = change(session);
         let after = session.parts();
         let mut areas = Vec::new();
-        let inked = std::mem::take(&mut session.inked);
+        let inked = session.ink.take_changed();
         if !inked.is_empty() {
             areas.push(inked);
         }
@@ -793,7 +775,7 @@ fn update<R>(change: impl FnOnce(&mut Session) -> R) -> Option<R> {
             for area in &areas {
                 let part = area.intersect(&origin);
                 if !part.is_empty() {
-                    dirty.push((screen.window, to_win32(&part.relative_to(&origin))));
+                    dirty.push((screen.window, part.relative_to(&origin).to_win32()));
                 }
             }
         }
@@ -835,48 +817,8 @@ fn set_cursor() {
         Some(Pointer::System(cursor)) => unsafe {
             SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
         },
-        Some(Pointer::Pen(width, scale)) => show_pen_cursor(width, scale),
+        Some(Pointer::Pen(width, scale)) => cursor::show_pen(width, scale),
         None => {}
-    }
-}
-
-/// Shows the ring cursor for a pen `width` pixels wide, made again only when
-/// the width or the DPI scale changes.
-fn show_pen_cursor(width: f32, scale: f32) {
-    let previous = PEN_CURSOR.get();
-    if let Some((made_for, cursor)) = previous
-        && made_for == (width, scale)
-    {
-        // SAFETY: our own cursor, alive until `free_pen_cursor`.
-        unsafe { SetCursor(cursor) };
-        return;
-    }
-    let cursor = cursor::pen(width, scale);
-    if cursor.is_null() {
-        // SAFETY: loading a shared system cursor; it is never freed.
-        unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_CROSS)) };
-        return;
-    }
-    PEN_CURSOR.set(Some(((width, scale), cursor)));
-    // SAFETY: the new cursor is shown before the one it replaces is freed.
-    unsafe {
-        SetCursor(cursor);
-        if let Some((_, old)) = previous {
-            DestroyCursor(old);
-        }
-    }
-}
-
-fn free_pen_cursor() {
-    let Some((_, cursor)) = PEN_CURSOR.take() else {
-        return;
-    };
-    // SAFETY: our own cursor; it is swapped out first if it is still shown.
-    unsafe {
-        if GetCursor() == cursor {
-            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
-        }
-        DestroyCursor(cursor);
     }
 }
 
@@ -963,12 +905,7 @@ fn finished() -> Option<Finished> {
         let selection = session.selection;
         let mut image = compose(&selection, &sources)?;
         let (width, height) = (image.width as i32, image.height as i32);
-        let whole = Rect {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-        };
+        let whole = Rect::from_points((0, 0), (width, height));
         session.ink.draw(
             &mut Canvas::new(&mut image.pixels, width, height, whole),
             (selection.left, selection.top),
@@ -1082,15 +1019,6 @@ fn paint(window: HWND) {
     }
 }
 
-fn to_win32(rect: &Rect) -> RECT {
-    RECT {
-        left: rect.left,
-        top: rect.top,
-        right: rect.right,
-        bottom: rect.bottom,
-    }
-}
-
 /// Copies `rect` from `source` to the same place in `target`.
 fn blit(target: HDC, rect: &Rect, source: HDC) {
     if rect.is_empty() {
@@ -1170,7 +1098,7 @@ fn text_width(dc: HDC, font: HFONT, text: &[u16]) -> i32 {
 
 /// Draws one line of text centred in `rect`.
 fn draw_text(dc: HDC, font: HFONT, text: &[u16], rect: &Rect, colour: u32) {
-    let mut place = to_win32(rect);
+    let mut place = rect.to_win32();
     // SAFETY: draws with our font into our DC; `text` and `place` outlive the call.
     unsafe {
         SelectObject(dc, font);
@@ -1191,31 +1119,7 @@ fn draw_frame(canvas: &mut Canvas, selection: &Rect, scale: f32) {
     if selection.is_empty() {
         return;
     }
-    let border = px(BORDER, scale).max(1);
-    let outer = selection.inflate(border);
-    let sides = [
-        Rect {
-            bottom: selection.top,
-            ..outer
-        },
-        Rect {
-            top: selection.bottom,
-            ..outer
-        },
-        Rect {
-            left: outer.left,
-            top: selection.top,
-            right: selection.left,
-            bottom: selection.bottom,
-        },
-        Rect {
-            left: selection.right,
-            top: selection.top,
-            right: outer.right,
-            bottom: selection.bottom,
-        },
-    ];
-    for side in sides {
+    for side in selection.outline(px(BORDER, scale).max(1)) {
         canvas.fill_rect(side, ACCENT);
     }
     let size = px(HANDLE, scale).max(5);
@@ -1348,11 +1252,6 @@ fn draw_toolbar(
     let edge = px(1.0, scale).max(1);
     let panel_radius = px(PANEL_RADIUS, scale) as f32;
     let button_radius = px(BUTTON_RADIUS, scale) as f32;
-    let shown = || {
-        Button::ALL
-            .into_iter()
-            .filter(|&button| !toolbar.rect(button).is_empty())
-    };
     gdi_flush();
     {
         let mut canvas = canvas(back, area);
@@ -1365,8 +1264,7 @@ fn draw_toolbar(
         for line in toolbar.separators {
             canvas.fill_rect(line, PANEL_EDGE);
         }
-        for button in shown() {
-            let rect = toolbar.rect(button);
+        for (button, rect) in toolbar.buttons() {
             let fill = button_fill(button, state);
             if let Some(fill) = fill {
                 canvas.fill_rounded(rect, button_radius, fill);
@@ -1376,11 +1274,10 @@ fn draw_toolbar(
         }
     }
     let icon_width = px(ICON_SIZE, scale);
-    for button in shown() {
+    for (button, rect) in toolbar.buttons() {
         let Some((glyph, label)) = face(button) else {
             continue;
         };
-        let rect = toolbar.rect(button);
         let label: Vec<u16> = label.encode_utf16().collect();
         let label_width = if label.is_empty() {
             0
@@ -1397,9 +1294,9 @@ fn draw_toolbar(
         let icon = Rect {
             left,
             right: left + icon_width,
-            top: rect.top - lift,
-            bottom: rect.bottom - lift,
-        };
+            ..rect
+        }
+        .offset(0, -lift);
         draw_text(dc, fonts.icons, &[glyph], &icon, TEXT);
         if !label.is_empty() {
             let text = Rect {
