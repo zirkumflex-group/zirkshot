@@ -8,8 +8,9 @@
 //!
 //! The pencil in the toolbar turns drawing on: the bar then shows pen colours
 //! and widths, and dragging draws freehand strokes, clipped to the selection
-//! (Ctrl+Z undoes, Ctrl+Y redoes). The strokes are part of what is copied,
-//! saved or pinned.
+//! (Ctrl+Z undoes, Ctrl+Y redoes). The mouse wheel makes the pen wider or
+//! thinner, and the cursor is a ring as wide as the pen. The strokes are part
+//! of what is copied, saved or pinned.
 //!
 //! Each frame is composed off-screen and reaches the window in one blit, so a
 //! half-drawn frame (the dimmed image over the border, say) is never visible.
@@ -31,9 +32,9 @@ use windows_sys::core::PCWSTR;
 use crate::capture::{self, Shot, Surface};
 use crate::draw::{Canvas, colorref};
 use crate::geometry::{Image, Rect, Source, compose};
-use crate::ink::Ink;
+use crate::ink::{self, Ink};
 use crate::selection::{self, Button, COLOURS, Edges, Hit, Toolbar, WIDTHS, px};
-use crate::{clipboard, pin, save, tray, wide};
+use crate::{clipboard, cursor, pin, save, tray, wide};
 
 const CLASS_NAME: &str = "ZirkshotOverlay";
 const AUTO_CLOSE_TIMER: usize = 1;
@@ -50,7 +51,7 @@ const CLOSE_PRESSED: u32 = 0xA8241A;
 /// The pencil while drawing is on.
 const ACTIVE: u32 = 0x0067C0;
 const ACTIVE_HOVER: u32 = 0x1975C5;
-/// The chosen pen width.
+/// The width button matching the pen width.
 const SELECTED: u32 = 0x4A4A4A;
 const SELECTED_HOVER: u32 = 0x555555;
 /// The thin ring that keeps dark pen colours visible on the panel.
@@ -66,7 +67,8 @@ const PEN_COLOURS: [(u32, &str); COLOURS] = [
     (0x000000, "Black"),
     (0xFFFFFF, "White"),
 ];
-/// Pen widths in DIPs, their names, and the size of the dot showing each.
+/// Preset pen widths in DIPs, their names, and the size of the dot showing
+/// each. The mouse wheel sets the widths in between and beyond.
 const PEN_WIDTHS: [(f32, &str, f32); WIDTHS] = [
     (2.0, "Thin", 4.0),
     (4.0, "Medium", 7.0),
@@ -112,7 +114,7 @@ fn face(button: Button) -> Option<(u16, &'static str)> {
 
 fn tip(button: Button) -> &'static str {
     match button {
-        Button::Draw => "Draw (Ctrl+Z undoes)",
+        Button::Draw => "Draw (scroll to change the width, Ctrl+Z undoes)",
         Button::Colour(i) => PEN_COLOURS[i].1,
         Button::Width(i) => PEN_WIDTHS[i].1,
         Button::Pin => "Pin to the screen (Esc closes it)",
@@ -122,16 +124,33 @@ fn tip(button: Button) -> &'static str {
     }
 }
 
-/// Indexes into `PEN_COLOURS` and `PEN_WIDTHS`.
 #[derive(Clone, Copy, PartialEq)]
 struct Pen {
+    /// Index into `PEN_COLOURS`.
     colour: usize,
-    width: usize,
+    /// In DIPs.
+    width: f32,
 }
 
 thread_local! {
     /// The pen last chosen, for the next capture; red and medium at first.
-    static PEN: Cell<Pen> = const { Cell::new(Pen { colour: 0, width: 1 }) };
+    static PEN: Cell<Pen> = const {
+        Cell::new(Pen {
+            colour: 0,
+            width: PEN_WIDTHS[1].0,
+        })
+    };
+    /// The ring cursor last shown, with the pen width in pixels and the DPI
+    /// scale it was made for; freed when the overlay closes.
+    static PEN_CURSOR: Cell<Option<((f32, f32), HCURSOR)>> = const { Cell::new(None) };
+}
+
+/// The cursor to show: a system one, or the ring for a pen this many pixels
+/// wide on a monitor with this DPI scale.
+#[derive(Clone, Copy, PartialEq)]
+enum Pointer {
+    System(PCWSTR),
+    Pen(f32, f32),
 }
 
 /// What the toolbar shows besides its layout.
@@ -237,6 +256,9 @@ struct Session {
     /// Whether dragging draws (the pencil is on).
     drawing: bool,
     pen: Pen,
+    /// Mouse wheel movement short of a whole notch, from precise wheels and
+    /// touchpads.
+    wheel: i32,
     ink: Ink,
     /// Where the ink changed since the last repaint was requested.
     inked: Rect,
@@ -386,7 +408,7 @@ impl Session {
             },
             Target::Ink => {
                 let colour = PEN_COLOURS[self.pen.colour].0;
-                let width = PEN_WIDTHS[self.pen.width].0 * scale;
+                let width = self.pen.width * scale;
                 let area = self.ink.begin(point, width, colour);
                 self.inked = self.inked.union(&area);
                 Drag::Draw
@@ -465,9 +487,34 @@ impl Session {
         match button {
             Button::Draw => self.drawing = !self.drawing,
             Button::Colour(i) => self.pen.colour = i,
-            Button::Width(i) => self.pen.width = i,
+            Button::Width(i) => self.pen.width = PEN_WIDTHS[i].0,
             _ => return false,
         }
+        PEN.set(self.pen);
+        true
+    }
+
+    /// Makes the pen wider (`delta` > 0) or thinner by whole wheel notches
+    /// while drawing is on and no stroke is going on. True when the width
+    /// changed.
+    fn scroll(&mut self, delta: i32) -> bool {
+        if !self.drawing || self.drag == Drag::Draw {
+            self.wheel = 0;
+            return false;
+        }
+        // Turning the other way starts a new notch.
+        if self.wheel.signum() * delta.signum() < 0 {
+            self.wheel = 0;
+        }
+        self.wheel = self.wheel.saturating_add(delta);
+        let notch = WHEEL_DELTA as i32;
+        let notches = self.wheel / notch;
+        self.wheel %= notch;
+        let width = ink::step_width(self.pen.width, notches);
+        if width == self.pen.width {
+            return false;
+        }
+        self.pen.width = width;
         PEN.set(self.pen);
         true
     }
@@ -486,20 +533,22 @@ impl Session {
         self.inked = self.inked.union(&area);
     }
 
-    fn cursor(&self, point: (i32, i32), scale: f32) -> PCWSTR {
+    fn cursor(&self, point: (i32, i32), scale: f32) -> Pointer {
+        let pen = Pointer::Pen(self.pen.width * scale, scale);
         let hit = match self.drag {
-            Drag::Create { .. } | Drag::Draw => return IDC_CROSS,
-            Drag::Move { .. } => return IDC_SIZEALL,
+            Drag::Create { .. } => return Pointer::System(IDC_CROSS),
+            Drag::Draw => return pen,
+            Drag::Move { .. } => return Pointer::System(IDC_SIZEALL),
             Drag::Resize { edges, .. } => Hit::Edges(edges),
-            Drag::Press(_) => return IDC_HAND,
+            Drag::Press(_) => return Pointer::System(IDC_HAND),
             Drag::Idle => match self.target(point, scale) {
-                Target::Button(_) => return IDC_HAND,
-                Target::Toolbar => return IDC_ARROW,
-                Target::Ink => return IDC_CROSS,
+                Target::Button(_) => return Pointer::System(IDC_HAND),
+                Target::Toolbar => return Pointer::System(IDC_ARROW),
+                Target::Ink => return pen,
                 Target::Selection(hit) => hit,
             },
         };
-        match hit {
+        Pointer::System(match hit {
             Hit::Outside => IDC_CROSS,
             Hit::Inside => IDC_SIZEALL,
             Hit::Edges(edges) => match (edges.left || edges.right, edges.top || edges.bottom) {
@@ -508,7 +557,7 @@ impl Session {
                 (true, false) => IDC_SIZEWE,
                 _ => IDC_SIZENS,
             },
-        }
+        })
     }
 
     fn paint(&mut self, window: HWND, dc: HDC, area: Rect) {
@@ -681,6 +730,7 @@ pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
         hover: None,
         drawing: false,
         pen: PEN.get(),
+        wheel: 0,
         ink: Ink::default(),
         inked: Rect::default(),
     }));
@@ -712,6 +762,7 @@ pub fn close() {
         // SAFETY: these are our own windows.
         unsafe { DestroyWindow(screen.window) };
     }
+    free_pen_cursor();
 }
 
 /// Changes the session and repaints whatever the change affected. Never call
@@ -779,9 +830,53 @@ fn set_cursor() {
         let scale = session.screens[session.screen_for(point)].scale;
         Some(session.cursor(point, scale))
     });
-    if let Some(cursor) = cursor {
+    match cursor {
         // SAFETY: loading a shared system cursor; it is never freed.
-        unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), cursor)) };
+        Some(Pointer::System(cursor)) => unsafe {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
+        },
+        Some(Pointer::Pen(width, scale)) => show_pen_cursor(width, scale),
+        None => {}
+    }
+}
+
+/// Shows the ring cursor for a pen `width` pixels wide, made again only when
+/// the width or the DPI scale changes.
+fn show_pen_cursor(width: f32, scale: f32) {
+    let previous = PEN_CURSOR.get();
+    if let Some((made_for, cursor)) = previous
+        && made_for == (width, scale)
+    {
+        // SAFETY: our own cursor, alive until `free_pen_cursor`.
+        unsafe { SetCursor(cursor) };
+        return;
+    }
+    let cursor = cursor::pen(width, scale);
+    if cursor.is_null() {
+        // SAFETY: loading a shared system cursor; it is never freed.
+        unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_CROSS)) };
+        return;
+    }
+    PEN_CURSOR.set(Some(((width, scale), cursor)));
+    // SAFETY: the new cursor is shown before the one it replaces is freed.
+    unsafe {
+        SetCursor(cursor);
+        if let Some((_, old)) = previous {
+            DestroyCursor(old);
+        }
+    }
+}
+
+fn free_pen_cursor() {
+    let Some((_, cursor)) = PEN_CURSOR.take() else {
+        return;
+    };
+    // SAFETY: our own cursor; it is swapped out first if it is still shown.
+    unsafe {
+        if GetCursor() == cursor {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+        }
+        DestroyCursor(cursor);
     }
 }
 
@@ -1169,7 +1264,7 @@ fn button_fill(button: Button, state: ToolbarState) -> Option<u32> {
     let hover = state.hover == Some(button);
     match button {
         Button::Draw if state.drawing => Some(if hover { ACTIVE_HOVER } else { ACTIVE }),
-        Button::Width(i) if i == state.pen.width => {
+        Button::Width(i) if PEN_WIDTHS[i].0 == state.pen.width => {
             Some(if hover { SELECTED_HOVER } else { SELECTED })
         }
         _ if hover => Some(if close { CLOSE_HOVER } else { BUTTON_HOVER }),
@@ -1356,6 +1451,13 @@ unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONUP => {
             on_release(window, lparam);
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            let delta = (wparam >> 16) as u16 as i16 as i32;
+            if update(|session| session.scroll(delta)) == Some(true) {
+                set_cursor();
+            }
             return 0;
         }
         WM_CAPTURECHANGED => {

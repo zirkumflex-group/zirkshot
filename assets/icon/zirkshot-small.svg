@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<defs><linearGradient id="g0" gradientUnits="userSpaceOnUse" x1="12.8" y1="0" x2="51.20" y2="64.00"><stop offset="0" stop-color="#5353c8"/><stop offset="1" stop-color="#2a2585"/></linearGradient><linearGradient id="g1" gradientUnits="userSpaceOnUse" x1="19" y1="42.8109" x2="45.00" y2="22.39"><stop offset="0" stop-color="#c3cdff"/><stop offset="1" stop-color="#ffffff"/></linearGradient></defs>
+<rect x="4" y="4" width="56.00" height="56.00" rx="10" fill="url(#g0)"/>
+<rect x="12" y="12" width="12.00" height="4.00" rx="1" fill="#9fb2ff"/>
+<rect x="12" y="12" width="4.00" height="12.00" rx="1" fill="#9fb2ff"/>
+<rect x="40" y="12" width="12.00" height="4.00" rx="1" fill="#9fb2ff"/>
+<rect x="48" y="12" width="4.00" height="12.00" rx="1" fill="#9fb2ff"/>
+<rect x="12" y="48" width="12.00" height="4.00" rx="1" fill="#9fb2ff"/>
+<rect x="12" y="40" width="4.00" height="12.00" rx="1" fill="#9fb2ff"/>
+<rect x="40" y="48" width="12.00" height="4.00" rx="1" fill="#9fb2ff"/>
+<rect x="48" y="40" width="4.00" height="12.00" rx="1" fill="#9fb2ff"/>
+<polygon points="29.49,22.39 35.47,22.39 45.00,37.71 39.03,37.71" fill="#9fb2ff"/>
+<polygon points="19.00,42.81 25.55,42.81 35.47,22.39 28.92,22.39" fill="url(#g1)"/>
+</svg>

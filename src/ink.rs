@@ -7,6 +7,29 @@
 use crate::draw::Canvas;
 use crate::geometry::Rect;
 
+/// Pen widths in DIPs that the mouse wheel steps through, thinnest first.
+pub const WIDTH_STEPS: [f32; 17] = [
+    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 28.0, 32.0, 40.0, 48.0,
+];
+
+/// The pen width `notches` wheel steps wider than `width` (thinner when
+/// negative), stopping at the thinnest and the widest step.
+pub fn step_width(width: f32, notches: i32) -> f32 {
+    let mut width = width;
+    for _ in 0..notches.unsigned_abs() {
+        let next = if notches > 0 {
+            WIDTH_STEPS.into_iter().find(|&step| step > width)
+        } else {
+            WIDTH_STEPS.into_iter().rev().find(|&step| step < width)
+        };
+        let Some(next) = next else {
+            break;
+        };
+        width = next;
+    }
+    width
+}
+
 struct Stroke {
     points: Vec<(i32, i32)>,
     /// In physical pixels.
@@ -104,5 +127,33 @@ impl Ink {
         for stroke in &self.strokes {
             canvas.polyline(&stroke.points, origin, stroke.width, stroke.colour);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_width;
+
+    #[test]
+    fn wheel_steps_through_the_widths() {
+        assert_eq!(step_width(4.0, 1), 5.0);
+        assert_eq!(step_width(4.0, -1), 3.0);
+        assert_eq!(step_width(4.0, 3), 8.0);
+        assert_eq!(step_width(8.0, 0), 8.0);
+    }
+
+    #[test]
+    fn wheel_stops_at_the_ends() {
+        assert_eq!(step_width(48.0, 1), 48.0);
+        assert_eq!(step_width(1.0, -1), 1.0);
+        assert_eq!(step_width(4.0, -100), 1.0);
+        assert_eq!(step_width(4.0, i32::MIN), 1.0);
+    }
+
+    #[test]
+    fn widths_between_steps_go_to_the_next_one() {
+        assert_eq!(step_width(7.0, 1), 8.0);
+        assert_eq!(step_width(7.0, -1), 6.0);
+        assert_eq!(step_width(100.0, -1), 48.0);
     }
 }

@@ -6,6 +6,7 @@
 
 mod capture;
 mod clipboard;
+mod cursor;
 mod draw;
 mod geometry;
 mod ink;
