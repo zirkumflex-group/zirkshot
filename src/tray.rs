@@ -1,6 +1,7 @@
 //! Notification-area icon, its menu and balloon notifications.
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -10,6 +11,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::wide;
 
 const ICON_ID: u32 = 1;
+/// The ID of the app icon that `build.rs` embeds in the executable.
+const APP_ICON: u16 = 1;
 pub const COMMAND_CAPTURE: usize = 1;
 pub const COMMAND_QUIT: usize = 2;
 
@@ -29,17 +32,37 @@ fn data(window: HWND) -> NOTIFYICONDATAW {
     data
 }
 
+/// The app icon at the size of small icons, or the generic one when the
+/// executable has none.
+fn app_icon() -> HICON {
+    // SAFETY: loads an icon of our own module by ID (MAKEINTRESOURCE). Shared
+    // icons are kept by the system and never freed.
+    unsafe {
+        let icon = LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            APP_ICON as usize as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        );
+        if icon.is_null() {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        }
+    }
+}
+
 /// Adds the icon. `callback_message` is sent to `window` for mouse events.
 pub fn add(window: HWND, callback_message: u32, tip: &str) {
     let mut data = data(window);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = callback_message;
     copy_into(&mut data.szTip, tip);
-    // SAFETY: loading a stock icon; the structure is fully initialised.
-    unsafe {
-        data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-        Shell_NotifyIconW(NIM_ADD, &data);
-    }
+    data.hIcon = app_icon();
+    // SAFETY: the structure is fully initialised.
+    unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
 }
 
 pub fn remove(window: HWND) {

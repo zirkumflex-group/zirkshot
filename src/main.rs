@@ -6,9 +6,12 @@
 
 mod capture;
 mod clipboard;
+mod cursor;
 mod draw;
 mod geometry;
+mod ink;
 mod overlay;
+mod pin;
 mod save;
 mod selection;
 mod tray;
@@ -19,6 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
 };
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -50,6 +54,20 @@ enum Hotkey {
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Turns off the fade the desktop compositor plays when `window` appears.
+fn disable_transitions(window: HWND) {
+    let disabled: i32 = 1;
+    // SAFETY: passes a pointer to an i32 and its size, as the attribute expects.
+    unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            &disabled as *const i32 as *const _,
+            size_of::<i32>() as u32,
+        );
+    }
 }
 
 fn tray_tip() -> &'static str {
@@ -168,6 +186,7 @@ unsafe extern "system" fn window_proc(
         },
         WM_DESTROY => {
             overlay::close();
+            pin::close_all();
             tray::remove(window);
             // SAFETY: unregistering our own hotkey and ending our own loop.
             unsafe {
@@ -218,6 +237,7 @@ fn main() {
         return;
     }
     overlay::register_class();
+    pin::register_class();
     let class = wide(CLASS_NAME);
     // SAFETY: registers a class and creates a message-only window on this thread.
     let window = unsafe {
