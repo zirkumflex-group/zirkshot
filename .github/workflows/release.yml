@@ -1,0 +1,66 @@
+name: Release
+
+# Every push to main that changes more than Markdown checks and builds
+# Zirkshot, then publishes it as release v{version}-build.{run number} with
+# zirkshot.exe and SHA256SUMS.txt. Installed copies update themselves to the
+# release GitHub marks as latest (src/update.rs). Build numbers are this
+# workflow's run number: keep the file's name, or the count restarts at 1 and
+# new builds look older than the installed ones.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time, in push order. A push that comes in while another
+# waits replaces it; its changes are in the next release.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'zirkumflex-group/zirkshot' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Build
+        env:
+          ZIRKSHOT_BUILD: ${{ github.run_number }}
+        run: cargo build --release --locked
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # .cargo/config.toml links the C runtime in; without it the exe
+          # would not start on a Windows lacking the VC++ redistributable.
+          if grep -a -q -i 'vcruntime140' target/release/zirkshot.exe; then
+            echo "::error::zirkshot.exe depends on VCRUNTIME140.dll"
+            exit 1
+          fi
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+          mkdir dist
+          cp target/release/zirkshot.exe dist/
+          (cd dist && sha256sum zirkshot.exe > SHA256SUMS.txt)
+          gh release create "$tag" dist/zirkshot.exe dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Zirkshot ${version} (build ${GITHUB_RUN_NUMBER})" \
+            --generate-notes --latest

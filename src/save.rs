@@ -2,20 +2,19 @@
 
 use std::ffi::OsString;
 use std::io::{BufWriter, Write};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{HWND, SYSTEMTIME};
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
-use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT};
 
 use crate::geometry::Image;
-use crate::{tray, wide};
+use crate::{known_folder, tray, wide};
 
 /// Room for paths longer than `MAX_PATH`.
 const PATH_CAPACITY: usize = 32 * 1024;
@@ -30,25 +29,8 @@ pub fn file_name(time: &SYSTEMTIME) -> String {
 
 /// The user's Pictures folder as a zero-terminated wide string.
 fn pictures_folder() -> Option<Vec<u16>> {
-    let mut path: *mut u16 = std::ptr::null_mut();
-    // SAFETY: the shell allocates `path`, which must be freed whether or not
-    // the call succeeded; it is read only up to its terminating zero.
-    unsafe {
-        let status = SHGetKnownFolderPath(
-            &FOLDERID_Pictures,
-            KF_FLAG_DEFAULT as u32,
-            std::ptr::null_mut(),
-            &mut path,
-        );
-        let folder = (status >= 0 && !path.is_null()).then(|| {
-            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-            let mut folder = std::slice::from_raw_parts(path, len).to_vec();
-            folder.push(0);
-            folder
-        });
-        CoTaskMemFree(path as *const _);
-        folder
-    }
+    let folder = known_folder(&FOLDERID_Pictures, KF_FLAG_DEFAULT)?;
+    Some(folder.as_os_str().encode_wide().chain(Some(0)).collect())
 }
 
 /// Shows the Save dialog, modal to `owner`, starting in Pictures (Windows
