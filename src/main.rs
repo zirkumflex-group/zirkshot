@@ -1,6 +1,6 @@
 //! Zirkshot: tray-resident screenshot tool. While idle the process is one
-//! hidden message window with a hotkey and a tray icon; nothing graphical is
-//! loaded until a capture starts.
+//! hidden window with a hotkey and a tray icon; nothing graphical is loaded
+//! until a capture starts.
 
 #![windows_subsystem = "windows"]
 
@@ -26,6 +26,7 @@ use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -51,9 +52,11 @@ const WM_APP_CAPTURE: u32 = WM_APP + 2;
 const WM_APP_UPDATED: u32 = WM_APP + 3;
 const UPDATE_TIMER: usize = 1;
 const RESTART_TIMER: usize = 2;
+const TRAY_TIMER: usize = 3;
 const FIRST_CHECK_MS: u32 = 30_000;
 const CHECK_EVERY_MS: u32 = 6 * 60 * 60 * 1000;
 const RESTART_RETRY_MS: u32 = 60_000;
+const TRAY_RETRY_MS: u32 = 5_000;
 
 /// The message Explorer broadcasts when the taskbar is (re)created.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -74,6 +77,12 @@ enum Hotkey {
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// The value following the argument `name`.
+fn argument_value<T: FromStr>(arguments: &[String], name: &str) -> Option<T> {
+    let at = arguments.iter().position(|argument| argument == name)?;
+    arguments.get(at + 1)?.parse().ok()
 }
 
 fn exe() -> &'static Path {
@@ -133,7 +142,7 @@ fn snipping_tool_owns_print_screen() -> bool {
 /// Registers PrintScreen, or Ctrl+PrintScreen when PrintScreen is taken.
 fn register_hotkey(window: HWND) -> Hotkey {
     let key = VK_SNAPSHOT as u32;
-    // SAFETY: `window` is our message window.
+    // SAFETY: `window` is our main window.
     let registered = |modifiers| unsafe { RegisterHotKey(window, HOTKEY_ID, modifiers, key) != 0 };
     let hotkey = if registered(MOD_NOREPEAT) {
         Hotkey::PrintScreen
@@ -167,6 +176,18 @@ fn explain_hotkey(window: HWND, hotkey: Hotkey) {
             "Zirkshot has no hotkey",
             &format!("{holder} Ctrl+PrintScreen is taken too. Capture from the tray icon."),
         ),
+    }
+}
+
+/// Puts the icon in the tray, trying again later when Explorer is not ready.
+fn show_tray_icon(window: HWND) {
+    // SAFETY: a timer on our own window.
+    unsafe {
+        if tray::add(window, WM_APP_TRAY, tray_tip()) {
+            KillTimer(window, TRAY_TIMER);
+        } else {
+            SetTimer(window, TRAY_TIMER, TRAY_RETRY_MS, None);
+        }
     }
 }
 
@@ -252,6 +273,7 @@ unsafe extern "system" fn window_proc(
         },
         WM_TIMER if wparam == UPDATE_TIMER => start_update_check(window),
         WM_TIMER if wparam == RESTART_TIMER => restart_if_idle(window),
+        WM_TIMER if wparam == TRAY_TIMER => show_tray_icon(window),
         WM_APP_UPDATED => {
             // No more checks; the restart is retried until nothing is open.
             // A restart destroys the window, and its timers with it.
@@ -265,6 +287,8 @@ unsafe extern "system" fn window_proc(
         WM_DESTROY => {
             overlay::close();
             pin::close_all();
+            // The icon stays until then, so a failed save can still be reported.
+            save::finish();
             tray::remove(window);
             // SAFETY: unregistering our own hotkey and ending our own loop.
             unsafe {
@@ -272,9 +296,10 @@ unsafe extern "system" fn window_proc(
                 PostQuitMessage(0);
             }
         }
-        _ if message != 0 && message == TASKBAR_CREATED.load(Relaxed) => {
-            tray::add(window, WM_APP_TRAY, tray_tip());
-        }
+        // Windows is shutting down or the user signs out: the process may be
+        // ended as soon as this returns.
+        WM_ENDSESSION if wparam != 0 => save::finish(),
+        _ if message != 0 && message == TASKBAR_CREATED.load(Relaxed) => show_tray_icon(window),
         // SAFETY: forwarding unhandled messages unchanged.
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
@@ -295,6 +320,12 @@ fn main() {
     let exe = exe();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| arguments.iter().any(|argument| argument == name);
+    // Must happen before any window exists, so coordinates are physical pixels.
+    // SAFETY: a process-wide setting with no pointers involved.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if let Some(owner) = argument_value::<usize>(&arguments, save::DIALOG_ARGUMENT) {
+        return save::run_dialog(owner as HWND);
+    }
     if flag("--update-check") {
         return check_for_update();
     }
@@ -303,9 +334,6 @@ fn main() {
     }
     instance::wait_for_predecessor(&arguments);
     update::clean_up(exe);
-    // Must happen before any window exists, so coordinates are physical pixels.
-    // SAFETY: a process-wide setting with no pointers involved.
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let capture_requested = flag("--capture");
     if !instance::claim() {
         // Another Zirkshot runs; pass `--capture` on to it.
@@ -324,7 +352,10 @@ fn main() {
     overlay::register_class();
     pin::register_class();
     let class = wide(instance::CLASS_NAME);
-    // SAFETY: registers a class and creates a message-only window on this thread.
+    // Never shown, but not a message-only window: those get no broadcasts, and
+    // without `TaskbarCreated` the tray icon would be gone for good once
+    // Explorer restarts.
+    // SAFETY: registers a class and creates a hidden window on this thread.
     let window = unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let definition = WNDCLASSW {
@@ -339,15 +370,15 @@ fn main() {
             Relaxed,
         );
         CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             class.as_ptr(),
             class.as_ptr(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
             std::ptr::null(),
@@ -357,7 +388,7 @@ fn main() {
         return;
     }
     let hotkey = register_hotkey(window);
-    tray::add(window, WM_APP_TRAY, tray_tip());
+    show_tray_icon(window);
     // The hotkey was explained when Zirkshot first started; an update restart
     // only says what it updated to.
     if flag("--updated") {

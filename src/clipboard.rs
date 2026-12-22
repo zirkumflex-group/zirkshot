@@ -15,7 +15,7 @@ pub fn set_dib(owner: HWND, dib: &[u8]) -> bool {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        // SAFETY: `owner` is our own message window.
+        // SAFETY: `owner` is our own main window.
         unsafe { OpenClipboard(owner) != 0 }
     });
     if !opened {

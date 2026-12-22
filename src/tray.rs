@@ -55,15 +55,17 @@ fn app_icon() -> HICON {
     }
 }
 
-/// Adds the icon. `callback_message` is sent to `window` for mouse events.
-pub fn add(window: HWND, callback_message: u32, tip: &str) {
+/// Adds the icon, or updates it when it is there already. `callback_message`
+/// is sent to `window` for mouse events. False when Explorer did not take it,
+/// which happens while it is busy starting up.
+pub fn add(window: HWND, callback_message: u32, tip: &str) -> bool {
     let mut data = data(window);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = callback_message;
     copy_into(&mut data.szTip, tip);
     data.hIcon = app_icon();
     // SAFETY: the structure is fully initialised.
-    unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+    unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 || Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
 }
 
 pub fn remove(window: HWND) {
@@ -113,6 +115,9 @@ pub fn show_menu(window: HWND, version: &str, start_with_windows: bool) -> Optio
             window,
             std::ptr::null(),
         );
+        // Without this the menu can close at once the next time it is shown
+        // (see the remarks on TrackPopupMenu).
+        PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
         (chosen > 0).then_some(chosen as usize)
     }

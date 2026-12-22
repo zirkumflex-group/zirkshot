@@ -1,5 +1,6 @@
 # Build output
 /target
+__pycache__/
 
 # Internal planning, research spikes and agent instructions: kept locally,
 # not published.

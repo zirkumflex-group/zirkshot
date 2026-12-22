@@ -11,12 +11,13 @@ use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE, PostMessageW, WM_CLOSE,
+    AllowSetForegroundWindow, FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE, PostMessageW,
+    WM_CLOSE,
 };
 
-use crate::wide;
+use crate::{argument_value, wide};
 
-/// The class of the hidden message window every running Zirkshot has.
+/// The class of the hidden main window every running Zirkshot has.
 pub const CLASS_NAME: &str = "ZirkshotMessageWindow";
 const MUTEX: &str = "Local\\Zirkshot.SingleInstance";
 
@@ -30,25 +31,46 @@ pub fn claim() -> bool {
     }
 }
 
-/// The message window of the running Zirkshot, or null when none runs.
+/// The main window of the running Zirkshot, or null when none runs. Build 1
+/// had a message-only window, which is looked up separately; it can still be
+/// running when a newer exe has replaced it on disk.
 fn window() -> HWND {
-    // SAFETY: looking up a message window by class name.
-    unsafe {
-        FindWindowExW(
-            HWND_MESSAGE,
-            std::ptr::null_mut(),
-            wide(CLASS_NAME).as_ptr(),
-            std::ptr::null(),
-        )
+    let class = wide(CLASS_NAME);
+    let find = |parent| {
+        // SAFETY: looking up a window by class name.
+        unsafe {
+            FindWindowExW(
+                parent,
+                std::ptr::null_mut(),
+                class.as_ptr(),
+                std::ptr::null(),
+            )
+        }
+    };
+    let found = find(std::ptr::null_mut());
+    if found.is_null() {
+        find(HWND_MESSAGE)
+    } else {
+        found
     }
 }
 
 /// Posts `message` to the running Zirkshot, if there is one.
 pub fn post(message: u32) {
     let running = window();
-    if !running.is_null() {
-        // SAFETY: posting to the running instance's window.
-        unsafe { PostMessageW(running, message, 0, 0) };
+    if running.is_null() {
+        return;
+    }
+    let mut pid = 0;
+    // SAFETY: posting to the running instance's window.
+    unsafe {
+        // Windows lets the program the user just started take the foreground,
+        // not one in the background. Pass that on, or the overlay opened by
+        // `--capture` would not get the keyboard. Without the right to it this
+        // fails, which does no harm.
+        GetWindowThreadProcessId(running, &mut pid);
+        AllowSetForegroundWindow(pid);
+        PostMessageW(running, message, 0, 0);
     }
 }
 
@@ -81,11 +103,7 @@ pub fn start_successor(exe: &Path, notice: &str) -> std::io::Result<()> {
 /// Waits up to 30 s for the process `--replaces` names, which may still be
 /// exiting and holding the mutex.
 pub fn wait_for_predecessor(arguments: &[String]) {
-    let replaces = arguments
-        .iter()
-        .position(|argument| argument == "--replaces")
-        .and_then(|at| arguments.get(at + 1)?.parse().ok());
-    if let Some(pid) = replaces {
+    if let Some(pid) = argument_value(arguments, "--replaces") {
         wait_for_exit(pid, 30_000);
     }
 }

@@ -42,7 +42,8 @@ program holds PrintScreen) or click the tray icon, then drag over the frozen
 screen. The selection stays when you let go:
 
 - drag inside it to move it, drag an edge or corner to resize it, drag
-  elsewhere to start a new one;
+  elsewhere to start a new one. The arrow keys move it by a pixel (ten with
+  Ctrl) and with Shift they resize it; Ctrl+A selects the whole monitor;
 - the **pencil** turns drawing on: the toolbar opens pen colours and widths,
   and dragging draws on the selection. The mouse wheel makes the pen wider or
   thinner, and the cursor is a ring as wide as the pen. Ctrl+Z undoes a
@@ -62,8 +63,8 @@ cargo run
 ```
 
 The icon is drawn by `assets/icon/make_icon.py` (needs Pillow), which writes
-`zirkshot.ico` and SVG copies next to it; `build.rs` embeds the .ico in the
-executable. `.cargo/config.toml` links the C runtime statically, so the exe
+`zirkshot.ico` and SVG copies next to it; `build.rs` embeds the .ico, the
+version information and `assets/zirkshot.manifest` in the executable. `.cargo/config.toml` links the C runtime statically, so the exe
 needs no Visual C++ redistributable. The release workflow sets
 `ZIRKSHOT_BUILD` to its run number; `cargo test -- --ignored` also runs a test
 that reads a real GitHub release.
