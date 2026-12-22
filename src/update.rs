@@ -7,6 +7,7 @@
 //! process restarts into it once no capture or pin is open.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
@@ -119,7 +120,11 @@ fn swap(exe: &Path, new: &[u8]) -> Result<(), String> {
     let incoming = sibling(exe, ".new");
     let old = sibling(exe, ".old");
     let failed = |error: std::io::Error| format!("Cannot replace {}: {error}", exe.display());
-    fs::write(&incoming, new).map_err(failed)?;
+    // On disk before it takes the exe's place: a power cut could otherwise
+    // leave an installed Zirkshot that no longer starts.
+    fs::File::create(&incoming)
+        .and_then(|mut file| file.write_all(new).and_then(|()| file.sync_all()))
+        .map_err(failed)?;
     let _ = fs::remove_file(&old);
     if let Err(error) = fs::rename(exe, &old) {
         let _ = fs::remove_file(&incoming);

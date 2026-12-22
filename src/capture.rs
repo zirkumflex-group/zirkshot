@@ -65,7 +65,8 @@ struct RawBitmap {
     bits: usize,
 }
 
-fn monitor_rects() -> Vec<Rect> {
+/// Where every monitor is on the virtual desktop.
+pub fn monitor_rects() -> Vec<Rect> {
     unsafe extern "system" fn each(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the Vec passed below and `rect` is valid during the callback.
         unsafe {

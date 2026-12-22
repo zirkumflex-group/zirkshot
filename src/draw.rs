@@ -102,21 +102,25 @@ impl<'a> Canvas<'a> {
             let (ax, ay) = (a.0 as f32 + 0.5, a.1 as f32 + 0.5);
             let (dx, dy) = ((b.0 - a.0) as f32, (b.1 - a.1) as f32);
             let length_squared = dx * dx + dy * dy;
+            let per_length_squared = if length_squared > 0.0 {
+                1.0 / length_squared
+            } else {
+                0.0
+            };
             for y in part.top..part.bottom {
                 let py = y as f32 + 0.5 - ay;
-                let row = (y - area.top) as usize * stride;
-                for x in part.left..part.right {
+                let start = (y - area.top) as usize * stride + (part.left - area.left) as usize;
+                let cells = &mut coverage[start..][..part.width() as usize];
+                // Plain arithmetic without branches or calls (`hypot`,
+                // `round`), so the compiler can do several pixels at once.
+                for (x, cell) in (part.left..part.right).zip(cells) {
                     let px = x as f32 + 0.5 - ax;
                     // The nearest point of the segment, as a fraction of its length.
-                    let along = if length_squared > 0.0 {
-                        ((px * dx + py * dy) / length_squared).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let distance = (px - along * dx).hypot(py - along * dy);
+                    let along = ((px * dx + py * dy) * per_length_squared).clamp(0.0, 1.0);
+                    let (off_x, off_y) = (px - along * dx, py - along * dy);
+                    let distance = (off_x * off_x + off_y * off_y).sqrt();
                     let cover = (radius + 0.5 - distance).clamp(0.0, 1.0);
-                    let cell = &mut coverage[row + (x - area.left) as usize];
-                    *cell = (*cell).max((cover * 255.0).round() as u8);
+                    *cell = (*cell).max((cover * 255.0 + 0.5) as u8);
                 }
             }
         }
@@ -203,6 +207,32 @@ mod tests {
         // Somewhere along the arc a pixel is only partly covered.
         let partial = (2..8).any(|i| at(i, i) != INK && at(i, i) != BACKGROUND);
         assert!(partial);
+    }
+
+    #[test]
+    fn polyline_is_round_ended_and_as_wide_as_asked() {
+        let mut pixels = vec![BACKGROUND; 40 * 20];
+        let mut canvas = Canvas::new(&mut pixels, 40, 20, rect(0, 0, 40, 20));
+        // Counted from (100, 100): a line from (10, 10) to (30, 10) and back.
+        canvas.polyline(&[(110, 110), (130, 110), (110, 110)], (100, 100), 5.0, INK);
+        let at = |x: usize, y: usize| pixels[y * 40 + x];
+        for x in 10..=30 {
+            let filled = (0..20).filter(|&y| at(x, y) == INK).count();
+            assert_eq!(filled, 5, "column {x}");
+        }
+        assert_eq!(at(8, 10), INK, "the round end");
+        assert_eq!(at(7, 10), BACKGROUND);
+        assert_ne!(at(8, 8), INK, "the corner is rounded off");
+    }
+
+    #[test]
+    fn polyline_of_one_point_is_a_dot() {
+        let mut pixels = vec![BACKGROUND; 11 * 11];
+        let mut canvas = Canvas::new(&mut pixels, 11, 11, rect(0, 0, 11, 11));
+        canvas.polyline(&[(5, 5)], (0, 0), 3.0, INK);
+        let at = |x: usize, y: usize| pixels[y * 11 + x];
+        assert!([at(5, 5), at(4, 5), at(6, 5), at(5, 4), at(5, 6)] == [INK; 5]);
+        assert_eq!(at(5, 8), BACKGROUND);
     }
 
     #[test]

@@ -3,8 +3,10 @@
 //!
 //! The selection stays when the mouse button is released. It can then be
 //! moved, resized by its edges and corners, or replaced by dragging outside
-//! it, and is copied or saved with the toolbar under it or with Ctrl+C (or
-//! Enter) and Ctrl+S, or pinned to the screen.
+//! it, or from the keyboard: the arrow keys move it, with Shift they resize
+//! it, and Ctrl+A selects the whole monitor. It is copied or saved with the
+//! toolbar under it or with Ctrl+C (or Enter) and Ctrl+S, or pinned to the
+//! screen.
 //!
 //! The pencil in the toolbar turns drawing on: the bar then shows pen colours
 //! and widths, and dragging draws freehand strokes, clipped to the selection
@@ -22,8 +24,8 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE,
-    VK_RETURN, VK_SHIFT,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::PCWSTR;
@@ -37,6 +39,9 @@ use crate::{clipboard, cursor, disable_transitions, pin, save, tray, wide};
 
 const CLASS_NAME: &str = "ZirkshotOverlay";
 const AUTO_CLOSE_TIMER: usize = 1;
+/// How many pixels an arrow key moves the selection by, alone and with Ctrl.
+const STEP: i32 = 1;
+const CTRL_STEP: i32 = 10;
 
 // Colours, as 0xRRGGBB.
 const ACCENT: u32 = 0x00A0FF;
@@ -252,6 +257,9 @@ struct Session {
     /// Whether dragging draws (the pencil is on).
     drawing: bool,
     pen: Pen,
+    /// The Save dialog is opening or open. It comes from another process, so
+    /// until it is there the overlay would still take clicks and keys.
+    saving: bool,
     /// Mouse wheel movement short of a whole notch, from precise wheels and
     /// touchpads.
     wheel: i32,
@@ -291,6 +299,15 @@ impl Session {
                     })
                     .unwrap_or(0)
             })
+    }
+
+    /// The sides on which the mouse at `point` cannot go further.
+    fn stops(&self, point: (i32, i32)) -> Edges {
+        selection::stops(point, |point| {
+            self.screens
+                .iter()
+                .any(|screen| screen.shot.rect.contains(point))
+        })
     }
 
     fn pressed(&self) -> Option<Button> {
@@ -421,7 +438,10 @@ impl Session {
                         anchor,
                         started: true,
                     };
-                    self.selection = Rect::from_points(anchor, point);
+                    self.selection = Rect::from_points(
+                        selection::corner(anchor, self.stops(anchor)),
+                        selection::corner(point, self.stops(point)),
+                    );
                 }
             }
             Drag::Move { grab, original } => {
@@ -432,8 +452,10 @@ impl Session {
                 grab,
                 original,
             } => {
-                self.selection = selection::resized(&original, edges, x - grab.0, y - grab.1)
-                    .intersect(&self.desktop);
+                let (dx, dy) =
+                    selection::edge_shift(&original, edges, grab, point, self.stops(point));
+                self.selection =
+                    selection::resized(&original, edges, dx, dy).intersect(&self.desktop);
             }
             Drag::Press(_) => {}
             Drag::Draw => self.ink.extend(point),
@@ -470,6 +492,27 @@ impl Session {
             self.ink.finish(&self.selection);
         }
         drag
+    }
+
+    /// Moves the selection by (dx, dy), or with `resize` only its right and
+    /// bottom edges. Not while the mouse is dragging.
+    fn nudge(&mut self, (dx, dy): (i32, i32), resize: bool) {
+        if self.drag != Drag::Idle || self.selection.is_empty() {
+            return;
+        }
+        let change = if resize {
+            selection::grown
+        } else {
+            selection::moved
+        };
+        self.selection = change(&self.selection, dx, dy, &self.desktop);
+    }
+
+    /// Selects the whole monitor at `point`. Not while the mouse is dragging.
+    fn select_monitor(&mut self, point: (i32, i32)) {
+        if self.drag == Drag::Idle {
+            self.selection = self.screens[self.screen_for(point)].shot.rect;
+        }
     }
 
     /// Applies a drawing setting from the toolbar; false for other buttons.
@@ -523,6 +566,9 @@ impl Session {
     }
 
     fn cursor(&self, point: (i32, i32), scale: f32) -> Pointer {
+        if self.saving {
+            return Pointer::System(IDC_WAIT);
+        }
         let pen = Pointer::Pen(self.pen.width * scale, scale);
         let hit = match self.drag {
             Drag::Create { .. } => return Pointer::System(IDC_CROSS),
@@ -652,7 +698,12 @@ pub fn is_open() -> bool {
     SESSION.with_borrow(|session| session.is_some())
 }
 
-/// Captures every monitor and shows the overlay. `owner` receives the clipboard.
+fn is_saving() -> bool {
+    SESSION.with_borrow(|session| session.as_ref().is_some_and(|session| session.saving))
+}
+
+/// Captures every monitor and shows the overlay, or tells the user when that
+/// fails. `owner` receives the clipboard and shows notifications.
 /// `auto_close_ms` closes the overlay by itself (used for measurements).
 pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
     if is_open() {
@@ -660,9 +711,6 @@ pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
     }
     let started = std::time::Instant::now();
     let shots = capture::capture_all();
-    if shots.is_empty() {
-        return None;
-    }
     let captured_ms = started.elapsed().as_secs_f64() * 1000.0;
     let class = wide(CLASS_NAME);
     let mut screens = Vec::with_capacity(shots.len());
@@ -683,6 +731,9 @@ pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
                 GetModuleHandleW(std::ptr::null()),
                 std::ptr::null(),
             );
+            if window.is_null() {
+                continue;
+            }
             // No fade-in: the first thing visible must be the frozen image.
             disable_transitions(window);
             (window, GetDpiForWindow(window))
@@ -694,6 +745,10 @@ pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
             back: None,
             fonts: None,
         });
+    }
+    if screens.is_empty() {
+        tray::notify(owner, "Zirkshot", "The screen could not be captured.");
+        return None;
     }
     let windows: Vec<HWND> = screens.iter().map(|screen| screen.window).collect();
     let desktop = screens
@@ -713,6 +768,7 @@ pub fn open(owner: HWND, auto_close_ms: Option<u32>) -> Option<Timing> {
         hover: None,
         drawing: false,
         pen: PEN.get(),
+        saving: false,
         wheel: 0,
         ink: Ink::default(),
     }));
@@ -745,6 +801,23 @@ pub fn close() {
         unsafe { DestroyWindow(screen.window) };
     }
     cursor::free_pen();
+}
+
+/// Closes the overlay when a monitor it covers has gone or changed its size or
+/// place: its windows and image no longer fit the screen.
+fn close_if_monitors_changed() {
+    let monitors = capture::monitor_rects();
+    let outdated = SESSION.with_borrow(|session| {
+        session.as_ref().is_some_and(|session| {
+            session
+                .screens
+                .iter()
+                .any(|screen| !monitors.contains(&screen.shot.rect))
+        })
+    });
+    if outdated {
+        close();
+    }
 }
 
 /// Changes the session and repaints whatever the change affected. Never call
@@ -802,13 +875,18 @@ fn mouse(window: HWND, lparam: LPARAM) -> Option<((i32, i32), f32)> {
     })
 }
 
-fn set_cursor() {
+/// Where the mouse is now, in virtual-desktop pixels.
+fn mouse_position() -> (i32, i32) {
     let mut point = POINT { x: 0, y: 0 };
     // SAFETY: writes the cursor position into `point`.
     unsafe { GetCursorPos(&mut point) };
+    (point.x, point.y)
+}
+
+fn set_cursor() {
+    let point = mouse_position();
     let cursor = SESSION.with_borrow(|session| {
         let session = session.as_ref()?;
-        let point = (point.x, point.y);
         let scale = session.screens[session.screen_for(point)].scale;
         Some(session.cursor(point, scale))
     });
@@ -852,6 +930,32 @@ fn on_release(window: HWND, lparam: LPARAM) {
     }
 }
 
+/// Changes the selection from the keyboard. That can put the toolbar under a
+/// mouse that has not moved, or take it away, so what it points at is looked
+/// up again. `change` also gets the mouse position.
+fn change_selection(change: impl FnOnce(&mut Session, (i32, i32))) {
+    let point = mouse_position();
+    update(|session| {
+        change(session, point);
+        if session.drag == Drag::Idle {
+            let scale = session.screens[session.screen_for(point)].scale;
+            session.hover = session.hovered(point, scale);
+        }
+    });
+    set_cursor();
+}
+
+/// The direction of an arrow key.
+fn arrow(key: u16) -> Option<(i32, i32)> {
+    match key {
+        VK_LEFT => Some((-1, 0)),
+        VK_RIGHT => Some((1, 0)),
+        VK_UP => Some((0, -1)),
+        VK_DOWN => Some((0, 1)),
+        _ => None,
+    }
+}
+
 /// Returns true when the key was handled.
 fn on_key(window: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
     let repeat = (lparam >> 30) & 1 != 0;
@@ -862,9 +966,18 @@ fn on_key(window: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
             GetKeyState(VK_SHIFT as i32) < 0,
         )
     };
-    match wparam as u16 {
+    let key = wparam as u16;
+    if let Some((dx, dy)) = arrow(key) {
+        let step = if ctrl { CTRL_STEP } else { STEP };
+        change_selection(|session, _| session.nudge((dx * step, dy * step), shift));
+        return true;
+    }
+    match key {
         VK_ESCAPE => close(),
         VK_RETURN if !repeat => copy(),
+        key if ctrl && !repeat && key == u16::from(b'A') => {
+            change_selection(|session, mouse| session.select_monitor(mouse));
+        }
         key if ctrl && !repeat && key == u16::from(b'C') => copy(),
         key if ctrl && !repeat && key == u16::from(b'S') => save(window),
         key if ctrl && key == u16::from(b'Z') => {
@@ -920,17 +1033,19 @@ fn finished() -> Option<Finished> {
     })
 }
 
-/// Copies the selection to the clipboard and closes the overlay.
+/// Copies the selection to the clipboard and closes the overlay. When the
+/// clipboard cannot be used it stays open, so the capture is not lost.
 fn copy() {
     let Some(Finished { owner, image, .. }) = finished() else {
         return;
     };
-    close();
-    if !clipboard::set_dib(owner, &image.to_dib()) {
+    if clipboard::set_dib(owner, &image.to_dib()) {
+        close();
+    } else {
         tray::notify(
             owner,
-            "Zirkshot",
-            "The clipboard is in use by another program.",
+            "Zirkshot could not copy the selection",
+            "The clipboard is in use by another program. Try again in a moment.",
         );
     }
 }
@@ -959,22 +1074,35 @@ fn save(window: HWND) {
     }) else {
         return;
     };
-    update(|session| session.hover = None);
+    update(|session| {
+        session.hover = None;
+        session.saving = true;
+    });
+    set_cursor();
     // The dialog disables only its owner; keep the other monitors' overlays
-    // from starting drags while it is open.
+    // from taking the focus from it. The owner is left to the dialog, or it
+    // would not get the focus back afterwards.
     for &other in &others {
         // SAFETY: our own overlay windows.
         unsafe { EnableWindow(other, 0) };
     }
-    let path = save::ask_path(dialog_owner);
+    let path = save::ask_path(dialog_owner, is_saving);
     // The overlay may have been closed meanwhile (tray Quit destroys it).
-    if is_open() {
-        for &other in &others {
-            // SAFETY: as above; the session still owns these windows.
-            unsafe { EnableWindow(other, 1) };
-        }
+    if !is_saving() {
+        return;
     }
     let Some(path) = path else {
+        update(|session| session.saving = false);
+        // SAFETY: as above; the session still owns these windows.
+        unsafe {
+            for &other in &others {
+                EnableWindow(other, 1);
+            }
+            // The dialog did both, unless its process ended unexpectedly.
+            EnableWindow(dialog_owner, 1);
+            SetForegroundWindow(dialog_owner);
+        }
+        set_cursor();
         return;
     };
     close();
@@ -1336,6 +1464,12 @@ unsafe extern "system" fn window_proc(
             set_cursor();
             return 1;
         }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL
+        | WM_KEYDOWN
+            if is_saving() =>
+        {
+            return 0;
+        }
         WM_LBUTTONDOWN => {
             on_press(window, lparam);
             return 0;
@@ -1371,6 +1505,19 @@ unsafe extern "system" fn window_proc(
             close();
             return 0;
         }
+        // Alt+F4. By default only this window would go, and its session would
+        // stay and block every later capture.
+        WM_CLOSE => {
+            close();
+            return 0;
+        }
+        WM_DISPLAYCHANGE => {
+            close_if_monitors_changed();
+            return 0;
+        }
+        // The window covers its monitor in physical pixels at any scale; by
+        // default it would be resized.
+        WM_DPICHANGED => return 0,
         _ => {}
     }
     // SAFETY: forwarding unhandled messages unchanged.
