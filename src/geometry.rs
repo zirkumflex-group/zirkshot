@@ -3,6 +3,11 @@
 
 use windows_sys::Win32::Foundation::RECT;
 
+/// A size in device-independent pixels as physical pixels.
+pub fn px(dips: f32, scale: f32) -> i32 {
+    (dips * scale).round() as i32
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub left: i32,
@@ -116,6 +121,44 @@ impl Rect {
         ]
     }
 
+    /// The parts of this rectangle outside `inner`; they do not overlap.
+    pub fn without(&self, inner: &Rect) -> [Rect; 4] {
+        let inner = inner.intersect(self);
+        if inner.is_empty() {
+            let none = Rect::default();
+            return [*self, none, none, none];
+        }
+        [
+            Rect {
+                bottom: inner.top,
+                ..*self
+            },
+            Rect {
+                top: inner.bottom,
+                ..*self
+            },
+            Rect {
+                left: self.left,
+                right: inner.left,
+                ..inner
+            },
+            Rect {
+                left: inner.right,
+                right: self.right,
+                ..inner
+            },
+        ]
+    }
+
+    pub fn from_win32(rect: &RECT) -> Rect {
+        Rect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    }
+
     pub fn to_win32(self) -> RECT {
         RECT {
             left: self.left,
@@ -171,13 +214,22 @@ pub fn compose(selection: &Rect, sources: &[Source]) -> Option<Image> {
 }
 
 impl Image {
-    /// A `CF_DIB` clipboard payload: BITMAPINFOHEADER + bottom-up 24-bit rows
-    /// padded to four bytes. 24 bits are used on purpose: GDI captures leave
-    /// the fourth byte zero, which some programs read as "fully transparent".
-    pub fn to_dib(&self) -> Vec<u8> {
-        let (w, h) = (self.width, self.height);
-        let stride = (w * 3).div_ceil(4) * 4;
-        let mut out = vec![0u8; DIB_HEADER_LEN + stride * h];
+    /// How many bytes `write_dib` fills.
+    pub fn dib_len(&self) -> usize {
+        DIB_HEADER_LEN + self.dib_stride() * self.height
+    }
+
+    /// Bytes per row: 24 bits a pixel, padded to four bytes.
+    fn dib_stride(&self) -> usize {
+        (self.width * 3).div_ceil(4) * 4
+    }
+
+    /// Writes a `CF_DIB` clipboard payload into `out`, which is `dib_len` zero
+    /// bytes: BITMAPINFOHEADER + bottom-up 24-bit rows. 24 bits are used on
+    /// purpose: GDI captures leave the fourth byte zero, which some programs
+    /// read as "fully transparent".
+    pub fn write_dib(&self, out: &mut [u8]) {
+        let (w, h, stride) = (self.width, self.height, self.dib_stride());
         out[0..4].copy_from_slice(&(DIB_HEADER_LEN as u32).to_le_bytes());
         out[4..8].copy_from_slice(&(w as i32).to_le_bytes());
         out[8..12].copy_from_slice(&(h as i32).to_le_bytes());
@@ -195,6 +247,12 @@ impl Image {
                 chunk.copy_from_slice(&pixel.to_le_bytes()[..3]);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn to_dib(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.dib_len()];
+        self.write_dib(&mut out);
         out
     }
 
@@ -248,6 +306,23 @@ mod tests {
                 rect(12, 2, 14, 7),
             ]
         );
+    }
+
+    #[test]
+    fn without_gives_the_parts_around_the_inner_rectangle() {
+        let outer = rect(0, 0, 10, 10);
+        assert_eq!(
+            outer.without(&rect(2, 3, 7, 8)),
+            [
+                rect(0, 0, 10, 3),
+                rect(0, 8, 10, 10),
+                rect(0, 3, 2, 8),
+                rect(7, 3, 10, 8),
+            ]
+        );
+        // Only the overlap counts, and without one everything is left.
+        assert_eq!(outer.without(&rect(5, -5, 20, 20))[2], rect(0, 0, 5, 10));
+        assert_eq!(outer.without(&rect(20, 0, 30, 10))[0], outer);
     }
 
     #[test]

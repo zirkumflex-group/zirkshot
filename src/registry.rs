@@ -1,10 +1,14 @@
 //! Values under `HKEY_CURRENT_USER`, the only hive Zirkshot touches.
 
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW,
+    RegSetKeyValueW,
 };
 
 use crate::wide;
+
+/// What Zirkshot remembers for itself; deleted when it is uninstalled.
+pub const APP_KEY: &str = r"Software\Zirkshot";
 
 /// Reads a value whose type is one of `kinds` into `data`; with an empty
 /// `data` it only checks that the value exists. Returns the value's size in
@@ -31,6 +35,13 @@ pub fn read(key: &str, name: &str, kinds: u32, data: &mut [u8]) -> Option<usize>
         )
     };
     (status == 0).then_some(size as usize)
+}
+
+/// Reads a DWORD value.
+pub fn read_u32(key: &str, name: &str) -> Option<u32> {
+    let mut data = [0u8; 4];
+    read(key, name, RRF_RT_REG_DWORD, &mut data)?;
+    Some(u32::from_le_bytes(data))
 }
 
 /// Writes a value of type `kind`, creating the key if it is missing.
@@ -76,7 +87,9 @@ pub fn delete_key(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Registry::{REG_BINARY, RRF_RT_ANY, RRF_RT_REG_BINARY};
+    use windows_sys::Win32::System::Registry::{
+        REG_BINARY, REG_DWORD, RRF_RT_ANY, RRF_RT_REG_BINARY,
+    };
 
     /// Deletes the scratch key even when an assertion fails.
     struct ScratchKey(String);
@@ -109,6 +122,10 @@ mod tests {
         assert_eq!(read(key, "flags", RRF_RT_REG_BINARY, &mut flags), Some(12));
         assert_eq!(flags[0], 3);
         assert_eq!(read(key, "text", RRF_RT_REG_BINARY, &mut flags), None);
+
+        write(key, "number", REG_DWORD, &7u32.to_le_bytes()).unwrap();
+        assert_eq!(read_u32(key, "number"), Some(7));
+        assert_eq!(read_u32(key, "text"), None);
 
         delete(key, "flags");
         assert_eq!(read(key, "flags", RRF_RT_ANY, &mut []), None);

@@ -6,7 +6,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HWND, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -21,13 +23,41 @@ use crate::{argument_value, wide};
 pub const CLASS_NAME: &str = "ZirkshotMessageWindow";
 const MUTEX: &str = "Local\\Zirkshot.SingleInstance";
 
-/// Takes the single-instance mutex, held until this process exits. False when
-/// another Zirkshot already holds it.
-pub fn claim() -> bool {
-    // SAFETY: creating a named mutex that lives until the process exits.
-    unsafe {
-        CreateMutexW(std::ptr::null(), 0, wide(MUTEX).as_ptr());
-        GetLastError() != ERROR_ALREADY_EXISTS
+#[derive(Debug, PartialEq)]
+pub enum Claim {
+    /// This process is the one Zirkshot.
+    Ours,
+    /// Another Zirkshot runs.
+    Taken,
+    /// Another Zirkshot runs as administrator. It gets no messages from here.
+    Elevated,
+}
+
+/// Takes the single-instance mutex, held until this process exits.
+pub fn claim() -> Claim {
+    claim_named(MUTEX)
+}
+
+fn claim_named(mutex: &str) -> Claim {
+    let name = wide(mutex);
+    // SAFETY: creating a named mutex that lives until the process exits. The
+    // error is read before anything else can change it.
+    let (handle, error) = unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        (handle, GetLastError())
+    };
+    match error {
+        ERROR_ALREADY_EXISTS => {
+            // This process may stay a while to ask whether to install it. With
+            // its handle it would keep the name taken, and the other Zirkshot
+            // could not start again after an update.
+            // SAFETY: the handle from above, not used again.
+            unsafe { CloseHandle(handle) };
+            Claim::Taken
+        }
+        ERROR_ACCESS_DENIED if handle.is_null() => Claim::Elevated,
+        // Any other failure must not keep Zirkshot from starting.
+        _ => Claim::Ours,
     }
 }
 
@@ -55,6 +85,11 @@ fn window() -> HWND {
     }
 }
 
+/// True when a Zirkshot runs that has got as far as creating its window.
+pub fn is_running() -> bool {
+    !window().is_null()
+}
+
 /// Posts `message` to the running Zirkshot, if there is one.
 pub fn post(message: u32) {
     let running = window();
@@ -75,10 +110,11 @@ pub fn post(message: u32) {
 }
 
 /// Asks the running Zirkshot to quit and waits up to 10 s for it to exit.
-pub fn close_running() {
+/// False when it still runs then.
+pub fn close_running() -> bool {
     let running = window();
     if running.is_null() {
-        return;
+        return true;
     }
     let mut pid = 0;
     // SAFETY: `running` is another process's window; WM_CLOSE makes it
@@ -87,7 +123,7 @@ pub fn close_running() {
         GetWindowThreadProcessId(running, &mut pid);
         PostMessageW(running, WM_CLOSE, 0, 0);
     }
-    wait_for_exit(pid, 10_000);
+    wait_for_exit(pid, 10_000)
 }
 
 /// Starts `exe` to take over from this process. `notice` (`--installed` or
@@ -108,13 +144,39 @@ pub fn wait_for_predecessor(arguments: &[String]) {
     }
 }
 
-fn wait_for_exit(pid: u32, timeout_ms: u32) {
+/// False when the process still runs after `timeout_ms`.
+fn wait_for_exit(pid: u32, timeout_ms: u32) -> bool {
     // SAFETY: a handle that may only wait, closed after the wait.
     unsafe {
         let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if !process.is_null() {
-            WaitForSingleObject(process, timeout_ms);
-            CloseHandle(process);
+        if process.is_null() {
+            return true;
         }
+        let result = WaitForSingleObject(process, timeout_ms);
+        CloseHandle(process);
+        result != WAIT_TIMEOUT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_can_be_claimed_once() {
+        let name = format!("Local\\Zirkshot-test-{}", std::process::id());
+        assert_eq!(claim_named(&name), Claim::Ours);
+        assert_eq!(claim_named(&name), Claim::Taken);
+    }
+
+    #[test]
+    fn a_refused_claim_does_not_keep_the_name_taken() {
+        let name = format!("Local\\Zirkshot-test-refused-{}", std::process::id());
+        // SAFETY: a mutex made and closed here.
+        let first = unsafe { CreateMutexW(std::ptr::null(), 0, wide(&name).as_ptr()) };
+        assert_eq!(claim_named(&name), Claim::Taken);
+        // SAFETY: as above.
+        unsafe { CloseHandle(first) };
+        assert_eq!(claim_named(&name), Claim::Ours);
     }
 }
