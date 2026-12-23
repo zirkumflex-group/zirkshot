@@ -1,19 +1,35 @@
-//! Freezes every monitor with GDI BitBlt, one thread per monitor.
+//! Freezes every monitor with GDI BitBlt, one thread per monitor, and finds the
+//! windows on them.
 
 use std::ffi::c_void;
 
-use windows_sys::Win32::Foundation::{LPARAM, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, IsIconic,
+    IsWindowVisible, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+};
 use windows_sys::core::BOOL;
 
 use crate::geometry::Rect;
 
-/// A frozen monitor: the captured image and a darkened copy, each a DIB
-/// section selected into its own memory DC so painting is a plain BitBlt.
+/// A frozen monitor: the captured image, and the frame its window shows, which
+/// starts out as a darkened copy of it. Each is a DIB section selected into its
+/// own memory DC, so showing the frame is a plain BitBlt.
 pub struct Shot {
     pub rect: Rect,
     pub bright: Surface,
-    pub dim: Surface,
+    pub frame: Surface,
+}
+
+/// Fills `target` with a darkened copy of `source`.
+pub fn darken(target: &mut [u32], source: &[u32]) {
+    for (out, pixel) in target.iter_mut().zip(source) {
+        *out = (pixel >> 1) & 0x007F_7F7F;
+    }
 }
 
 /// A 32-bit top-down DIB section selected into its own memory DC.
@@ -27,7 +43,7 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// An uninitialised surface, e.g. for composing frames off-screen.
+    /// A surface that nothing has been drawn on yet.
     pub fn new(width: i32, height: i32) -> Option<Surface> {
         let (bitmap, bits) = create_bitmap(width, height)?;
         let raw = RawBitmap {
@@ -70,13 +86,7 @@ pub fn monitor_rects() -> Vec<Rect> {
     unsafe extern "system" fn each(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the Vec passed below and `rect` is valid during the callback.
         unsafe {
-            let r = *rect;
-            (*(data as *mut Vec<Rect>)).push(Rect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            });
+            (*(data as *mut Vec<Rect>)).push(Rect::from_win32(&*rect));
         }
         1
     }
@@ -90,6 +100,69 @@ pub fn monitor_rects() -> Vec<Rect> {
             &mut rects as *mut _ as LPARAM,
         );
     }
+    rects
+}
+
+/// Reads a window attribute from the compositor.
+fn window_attribute<T: Default>(window: HWND, attribute: DWMWINDOWATTRIBUTE) -> Option<T> {
+    let mut value = T::default();
+    // SAFETY: `value` is plain data of the size given; the compositor writes no
+    // more than that.
+    let status = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            attribute as u32,
+            (&raw mut value).cast(),
+            size_of::<T>() as u32,
+        )
+    };
+    (status >= 0).then_some(value)
+}
+
+/// Whether a person sees `window` as one. Hidden and minimised windows are out,
+/// and so are those on another virtual desktop (cloaked), those that let the
+/// mouse through, overlays that never take the focus, and the desktop itself.
+fn is_seen(window: HWND) -> bool {
+    let mut class = [0u16; 16];
+    // SAFETY: plain queries, which fail harmlessly when the window has gone;
+    // `class` is as long as it is said to be.
+    let (shown, style, length) = unsafe {
+        (
+            IsWindowVisible(window) != 0 && IsIconic(window) == 0,
+            GetWindowLongW(window, GWL_EXSTYLE) as u32,
+            GetClassNameW(window, class.as_mut_ptr(), class.len() as i32),
+        )
+    };
+    let overlay = WS_EX_LAYERED | WS_EX_NOACTIVATE;
+    if !shown || style & WS_EX_TRANSPARENT != 0 || style & overlay == overlay {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
+    class != "Progman"
+        && class != "WorkerW"
+        && window_attribute::<u32>(window, DWMWA_CLOAKED).unwrap_or(0) == 0
+}
+
+/// Where the windows a person sees are on the virtual desktop, topmost first.
+pub fn window_rects() -> Vec<Rect> {
+    unsafe extern "system" fn each(window: HWND, data: LPARAM) -> BOOL {
+        if is_seen(window) {
+            // Without the invisible border that is there for resizing.
+            let bounds = window_attribute(window, DWMWA_EXTENDED_FRAME_BOUNDS);
+            let rect = bounds.unwrap_or_else(|| {
+                let mut rect = RECT::default();
+                // SAFETY: writes into `rect`, or leaves it empty.
+                unsafe { GetWindowRect(window, &mut rect) };
+                rect
+            });
+            // SAFETY: `data` is the Vec passed below.
+            unsafe { (*(data as *mut Vec<Rect>)).push(Rect::from_win32(&rect)) };
+        }
+        1
+    }
+    let mut rects: Vec<Rect> = Vec::new();
+    // SAFETY: the callback only runs during this call and only touches `rects`.
+    unsafe { EnumWindows(Some(each), &mut rects as *mut _ as LPARAM) };
     rects
 }
 
@@ -146,9 +219,7 @@ fn capture_monitor(rect: Rect) -> Option<(RawBitmap, RawBitmap)> {
         ReleaseDC(std::ptr::null_mut(), screen);
         let source = std::slice::from_raw_parts(bright_bits, len);
         let target = std::slice::from_raw_parts_mut(dim_bits, len);
-        for (out, pixel) in target.iter_mut().zip(source) {
-            *out = (pixel >> 1) & 0x007F_7F7F;
-        }
+        darken(target, source);
         ok != 0
     };
     if !copied {
@@ -188,30 +259,98 @@ fn into_surface(raw: RawBitmap, width: i32, height: i32) -> Surface {
     }
 }
 
-/// Captures all monitors at the same moment. Monitors that fail are skipped.
-pub fn capture_all() -> Vec<Shot> {
-    let rects = monitor_rects();
-    let raws: Vec<_> = std::thread::scope(|scope| {
+/// Captures the monitors at `rects`, all at the same moment, while this thread
+/// does `meanwhile`. A monitor that fails gives `None`.
+pub fn capture_all<T>(rects: &[Rect], meanwhile: impl FnOnce() -> T) -> (Vec<Option<Shot>>, T) {
+    let (raws, done) = std::thread::scope(|scope| {
         let workers: Vec<_> = rects
             .iter()
             .map(|&rect| scope.spawn(move || capture_monitor(rect)))
             .collect();
-        workers
+        let done = meanwhile();
+        let raws: Vec<_> = workers
             .into_iter()
             .map(|worker| worker.join().ok().flatten())
-            .collect()
+            .collect();
+        (raws, done)
     });
-    rects
-        .into_iter()
-        .zip(raws)
-        .filter_map(|(rect, raw)| {
-            let (bright, dim) = raw?;
-            let (width, height) = (rect.width(), rect.height());
-            Some(Shot {
-                rect,
-                bright: into_surface(bright, width, height),
-                dim: into_surface(dim, width, height),
-            })
+    let shots = rects.iter().zip(raws).map(|(&rect, raw)| {
+        let (bright, dim) = raw?;
+        let (width, height) = (rect.width(), rect.height());
+        Some(Shot {
+            rect,
+            bright: into_surface(bright, width, height),
+            frame: into_surface(dim, width, height),
         })
-        .collect()
+    });
+    (shots.collect(), done)
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    use super::*;
+    use crate::wide;
+
+    /// Shows a window beyond every monitor, without activating it.
+    fn show_window(at: Rect, style: WINDOW_EX_STYLE, class: &str) -> HWND {
+        let class = wide(class);
+        // SAFETY: a plain window of a system class, destroyed by the test.
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_TOOLWINDOW | style,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                at.left,
+                at.top,
+                at.width(),
+                at.height(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!window.is_null());
+            ShowWindow(window, SW_SHOWNA);
+            window
+        }
+    }
+
+    #[test]
+    fn finds_the_windows_a_person_sees_topmost_first() {
+        let desktop = monitor_rects()
+            .iter()
+            .fold(Rect::default(), |all, rect| all.union(rect));
+        let beyond = (desktop.left - 3000, desktop.top - 3000);
+        let place = |i: i32| Rect::from_points((0, 0), (150 + i, 90)).offset(beyond.0, beyond.1);
+        let windows = [
+            show_window(place(0), 0, "Static"),
+            show_window(place(1), WS_EX_TOPMOST, "Static"),
+            show_window(place(2), WS_EX_TRANSPARENT, "Static"),
+            show_window(place(3), WS_EX_LAYERED | WS_EX_NOACTIVATE, "Static"),
+            show_window(place(4), 0, "Static"),
+        ];
+        // SAFETY: our own window.
+        unsafe { ShowWindow(windows[4], SW_HIDE) };
+        let found = window_rects();
+        for window in windows {
+            // SAFETY: our own window.
+            unsafe { DestroyWindow(window) };
+        }
+        let at = |i| found.iter().position(|&rect| rect == place(i));
+        assert!(at(0).is_some() && at(1).is_some());
+        assert!(at(1) < at(0), "the topmost one comes first");
+        assert_eq!([at(2), at(3), at(4)], [None; 3]);
+    }
+
+    #[test]
+    fn works_while_it_captures_and_reports_what_failed() {
+        // Nothing can be captured in an area without pixels.
+        let (shots, done) = capture_all(&[Rect::default()], || 7);
+        assert_eq!(done, 7);
+        assert_eq!(shots.len(), 1);
+        assert!(shots[0].is_none());
+    }
 }

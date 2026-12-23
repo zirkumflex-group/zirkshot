@@ -1,10 +1,11 @@
 name: Checks
 
-# The same checks release.yml runs before it builds, on every pull request to main, so a
-# change that would fail them shows up before the merge instead of turning main red and
-# skipping the release. Every merge to main that changes more than Markdown publishes a
-# release that installed copies update to. No paths filter: this is meant to be a required
-# check, and a filtered-out pull request would never report it and could not merge.
+# Everything release.yml runs before it publishes, on every pull request to main, so a
+# change that would fail there shows up before the merge instead of turning main red and
+# skipping the release: format, lint, tests, the release build, and starting that build.
+# Every merge to main that changes more than Markdown publishes a release that installed
+# copies update to. No paths filter: this is meant to be a required check, and a
+# filtered-out pull request would never report it and could not merge.
 # Keep the toolchain and action pins in step with release.yml.
 on:
   pull_request:
@@ -33,3 +34,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # A release build differs from the tested one: optimised as a whole, and with a build
+      # number, which turns installing and updating on. The number is only a stand-in.
+      - name: Build
+        env:
+          ZIRKSHOT_BUILD: 1
+        run: cargo build --release --locked
+      # Bash, because PowerShell does not wait for a windowed program or see its exit code.
+      - name: Start the release build
+        shell: bash
+        timeout-minutes: 2
+        run: target/release/zirkshot.exe --self-test

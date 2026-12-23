@@ -4,6 +4,9 @@
 
 use crate::geometry::Rect;
 
+/// How many pixels of a line's area are checked for coverage at once.
+const RUN: usize = 32;
+
 pub struct Canvas<'a> {
     pixels: &'a mut [u32],
     width: i32,
@@ -38,6 +41,56 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Lays `colour` over `rect` with the given opacity (0 to 1).
+    pub fn blend_rect(&mut self, rect: Rect, colour: u32, opacity: f32) {
+        let area = rect.intersect(&self.clip);
+        if area.is_empty() {
+            return;
+        }
+        for y in area.top..area.bottom {
+            let row = (y * self.width) as usize;
+            for pixel in &mut self.pixels[row + area.left as usize..row + area.right as usize] {
+                *pixel = blend(*pixel, colour, opacity);
+            }
+        }
+    }
+
+    /// Draws the shadow of `shape`, which has corners of `radius` pixels and is
+    /// drawn over it afterwards. The shadow is as large, lies `drop` pixels
+    /// lower and fades out over `blur` pixels.
+    pub fn shadow(&mut self, shape: Rect, radius: f32, drop: i32, blur: f32, opacity: f32) {
+        let rect = shape.offset(0, drop);
+        let area = rect.inflate(blur.ceil() as i32).intersect(&self.clip);
+        if area.is_empty() {
+            return;
+        }
+        let centre_x = (rect.left + rect.right) as f32 / 2.0;
+        let centre_y = (rect.top + rect.bottom) as f32 / 2.0;
+        let half_x = rect.width() as f32 / 2.0 - radius;
+        let half_y = rect.height() as f32 / 2.0 - radius;
+        let corner = radius.ceil() as i32;
+        for y in area.top..area.bottom {
+            let dy = ((y as f32 + 0.5 - centre_y).abs() - half_y).max(0.0);
+            let row = (y * self.width) as usize;
+            // Between its corners the shape hides the shadow.
+            let hidden = if (shape.top + corner..shape.bottom - corner).contains(&y) {
+                let start = shape.left.clamp(area.left, area.right);
+                start..shape.right.clamp(start, area.right)
+            } else {
+                area.right..area.right
+            };
+            for part in [area.left..hidden.start, hidden.end..area.right] {
+                let pixels = &mut self.pixels[row + part.start as usize..row + part.end as usize];
+                for (x, pixel) in part.zip(pixels) {
+                    let dx = ((x as f32 + 0.5 - centre_x).abs() - half_x).max(0.0);
+                    let distance = (dx * dx + dy * dy).sqrt() - radius;
+                    let near = (1.0 - distance / blur).clamp(0.0, 1.0);
+                    *pixel = blend(*pixel, 0, opacity * near * near);
+                }
+            }
+        }
+    }
+
     /// Fills `rect` with rounded corners of `radius` pixels; a radius of half
     /// the shorter side gives a pill or a circle. Edges are antialiased.
     pub fn fill_rounded(&mut self, rect: Rect, radius: f32, colour: u32) {
@@ -53,7 +106,18 @@ impl<'a> Canvas<'a> {
         for y in area.top..area.bottom {
             let dy = (y as f32 + 0.5 - centre_y).abs() - half_y;
             let row = (y * self.width) as usize;
-            for x in area.left..area.right {
+            // Only the corners have edges to work out: what lies between them
+            // is solid, except in the top and bottom row of a tight curve.
+            let corner = if dy <= 0.0 { 0 } else { radius.ceil() as i32 };
+            let from = (rect.left + corner).clamp(area.left, area.right);
+            let to = (rect.right - corner).clamp(area.left, area.right);
+            let solid = if from < to && (dy <= 0.0 || radius - dy >= 0.5) {
+                from..to
+            } else {
+                area.right..area.right
+            };
+            self.pixels[row + solid.start as usize..row + solid.end as usize].fill(colour);
+            for x in (area.left..solid.start).chain(solid.end..area.right) {
                 let dx = (x as f32 + 0.5 - centre_x).abs() - half_x;
                 // Signed distance from the pixel centre to the rounded outline.
                 let outside = dx.max(0.0).hypot(dy.max(0.0));
@@ -73,16 +137,22 @@ impl<'a> Canvas<'a> {
     /// centres of the pixels at `points`, which are counted from `origin`
     /// rather than from the canvas corner. A single point gives a dot. Edges
     /// are antialiased, and where the line crosses itself it is still laid
-    /// down once, so its edges do not get darker there.
-    pub fn polyline(&mut self, points: &[(i32, i32)], origin: (i32, i32), width: f32, colour: u32) {
+    /// down once, so its edges do not get darker there. `bounds` holds the
+    /// `line_area` of every part of the line.
+    pub fn polyline(
+        &mut self,
+        points: &[(i32, i32)],
+        bounds: Rect,
+        origin: (i32, i32),
+        width: f32,
+        colour: u32,
+    ) {
         let Some(&first) = points.first() else {
             return;
         };
         let radius = width.max(1.0) / 2.0;
         let local = |(x, y): (i32, i32)| (x - origin.0, y - origin.1);
-        let area = polyline_area(points, width)
-            .offset(-origin.0, -origin.1)
-            .intersect(&self.clip);
+        let area = bounds.offset(-origin.0, -origin.1).intersect(&self.clip);
         if area.is_empty() {
             return;
         }
@@ -127,12 +197,18 @@ impl<'a> Canvas<'a> {
         for y in area.top..area.bottom {
             let row = (y * self.width) as usize;
             let cells = &coverage[(y - area.top) as usize * stride..][..stride];
-            for (x, &cover) in (area.left..area.right).zip(cells) {
-                let pixel = &mut self.pixels[row + x as usize];
-                match cover {
-                    0 => {}
-                    255 => *pixel = colour,
-                    _ => *pixel = blend(*pixel, colour, f32::from(cover) / 255.0),
+            let pixels = &mut self.pixels[row + area.left as usize..][..stride];
+            // The line touches little of its area: skip the rest a run at a time.
+            for (cells, pixels) in cells.chunks(RUN).zip(pixels.chunks_mut(RUN)) {
+                if cells.iter().fold(0, |any, cell| any | cell) == 0 {
+                    continue;
+                }
+                for (&cover, pixel) in cells.iter().zip(pixels) {
+                    match cover {
+                        0 => {}
+                        255 => *pixel = colour,
+                        _ => *pixel = blend(*pixel, colour, f32::from(cover) / 255.0),
+                    }
                 }
             }
         }
@@ -142,14 +218,16 @@ impl<'a> Canvas<'a> {
 /// The pixels a line `width` pixels wide from `a` to `b` can touch when
 /// `Canvas::polyline` draws it.
 pub fn line_area(a: (i32, i32), b: (i32, i32), width: f32) -> Rect {
-    Rect::from_points(a, b).inflate((width.max(1.0) / 2.0).ceil() as i32 + 2)
-}
-
-/// The pixels a line `width` pixels wide through `points` can touch.
-pub fn polyline_area(points: &[(i32, i32)], width: f32) -> Rect {
-    points.iter().fold(Rect::default(), |all, &point| {
-        all.union(&line_area(point, point, width))
-    })
+    // A pixel is touched when its centre is less than half the width and half
+    // a pixel away: this is the furthest whole number of pixels that still is.
+    let reach = (width.max(1.0) / 2.0 + 0.5).ceil() as i32 - 1;
+    let line = Rect::from_points(a, b).inflate(reach);
+    // The points are pixels, and a rectangle ends just before its last one.
+    Rect {
+        right: line.right + 1,
+        bottom: line.bottom + 1,
+        ..line
+    }
 }
 
 /// `over` laid on `under` with the given opacity (0 to 1).
@@ -210,11 +288,25 @@ mod tests {
     }
 
     #[test]
+    fn shadow_fades_out_and_stays_within_its_blur() {
+        let mut pixels = vec![INK; 40 * 40];
+        let mut canvas = Canvas::new(&mut pixels, 40, 40, rect(0, 0, 40, 40));
+        canvas.shadow(rect(12, 12, 28, 28), 4.0, 3, 6.0, 0.5);
+        let at = |x: usize, y: usize| pixels[y * 40 + x] & 0xFF;
+        let row: Vec<u32> = (0..12).map(|x| at(x, 20)).collect();
+        assert_eq!(row[5], 0xFF, "nothing beyond the blur");
+        assert!(row[6..].is_sorted_by(|a, b| a > b), "{row:X?}");
+        assert_eq!((at(20, 8), at(20, 37)), (0xFF, 0xFF));
+        assert!(at(20, 10) < 0xFF && at(20, 35) < 0xFF, "it lies lower");
+    }
+
+    #[test]
     fn polyline_is_round_ended_and_as_wide_as_asked() {
         let mut pixels = vec![BACKGROUND; 40 * 20];
         let mut canvas = Canvas::new(&mut pixels, 40, 20, rect(0, 0, 40, 20));
         // Counted from (100, 100): a line from (10, 10) to (30, 10) and back.
-        canvas.polyline(&[(110, 110), (130, 110), (110, 110)], (100, 100), 5.0, INK);
+        let points = [(110, 110), (130, 110), (110, 110)];
+        canvas.polyline(&points, rect(100, 100, 140, 120), (100, 100), 5.0, INK);
         let at = |x: usize, y: usize| pixels[y * 40 + x];
         for x in 10..=30 {
             let filled = (0..20).filter(|&y| at(x, y) == INK).count();
@@ -229,10 +321,30 @@ mod tests {
     fn polyline_of_one_point_is_a_dot() {
         let mut pixels = vec![BACKGROUND; 11 * 11];
         let mut canvas = Canvas::new(&mut pixels, 11, 11, rect(0, 0, 11, 11));
-        canvas.polyline(&[(5, 5)], (0, 0), 3.0, INK);
+        canvas.polyline(&[(5, 5)], rect(0, 0, 11, 11), (0, 0), 3.0, INK);
         let at = |x: usize, y: usize| pixels[y * 11 + x];
         assert!([at(5, 5), at(4, 5), at(6, 5), at(5, 4), at(5, 6)] == [INK; 5]);
         assert_eq!(at(5, 8), BACKGROUND);
+    }
+
+    #[test]
+    fn line_area_holds_every_pixel_a_line_touches() {
+        let whole = rect(0, 0, 120, 120);
+        for width in [0.5, 1.0, 1.25, 2.0, 2.5, 3.0, 4.0, 5.0, 6.25, 7.5, 48.0] {
+            for end in [(60, 60), (64, 61), (57, 66), (60, 40)] {
+                let mut pixels = vec![BACKGROUND; 120 * 120];
+                let mut canvas = Canvas::new(&mut pixels, 120, 120, whole);
+                canvas.polyline(&[(60, 60), end], whole, (0, 0), width, INK);
+                let area = line_area((60, 60), end, width);
+                for (i, &pixel) in pixels.iter().enumerate() {
+                    let at = (i as i32 % 120, i as i32 / 120);
+                    assert!(
+                        pixel == BACKGROUND || area.contains(at),
+                        "{width} {end:?} {at:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

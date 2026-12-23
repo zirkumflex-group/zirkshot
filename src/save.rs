@@ -6,7 +6,8 @@
 //! the process that showed it: about 11 MB the tray process would keep all day.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,13 @@ pub fn file_name(time: &SYSTEMTIME) -> String {
     let (year, month, day) = (time.wYear, time.wMonth, time.wDay);
     let (hour, minute, second) = (time.wHour, time.wMinute, time.wSecond);
     format!("Zirkshot {year:04}-{month:02}-{day:02} {hour:02}{minute:02}{second:02}.png")
+}
+
+fn now() -> SYSTEMTIME {
+    let mut time = SYSTEMTIME::default();
+    // SAFETY: fills in `time`.
+    unsafe { GetLocalTime(&mut time) };
+    time
 }
 
 /// The user's Pictures folder as a zero-terminated wide string.
@@ -148,14 +156,8 @@ fn decode_path(bytes: &[u8]) -> Option<PathBuf> {
 /// Shows the Save dialog, modal to `owner`, starting in Pictures (Windows
 /// then remembers the last folder used). `None` when the user cancels.
 fn show_dialog(owner: HWND) -> Option<PathBuf> {
-    // SAFETY: SYSTEMTIME is plain data; GetLocalTime fills it in.
-    let time = unsafe {
-        let mut time: SYSTEMTIME = std::mem::zeroed();
-        GetLocalTime(&mut time);
-        time
-    };
     let mut buffer = vec![0u16; PATH_CAPACITY];
-    let name: Vec<u16> = file_name(&time).encode_utf16().collect();
+    let name: Vec<u16> = file_name(&now()).encode_utf16().collect();
     buffer[..name.len()].copy_from_slice(&name);
     let filter: Vec<u16> = "PNG image (*.png)\0*.png\0\0".encode_utf16().collect();
     let extension = wide("png");
@@ -182,7 +184,8 @@ fn show_dialog(owner: HWND) -> Option<PathBuf> {
 
 /// `image` as an 8-bit RGB PNG. Filtering the rows makes photos and gradients
 /// smaller but text and flat windows about a quarter larger, so it is encoded
-/// both ways, side by side, and the smaller result is used.
+/// both ways, side by side, and the smaller result is used. For most captures
+/// `Up` gives smaller files than choosing a filter for each row.
 pub fn encode_png(image: &Image) -> Result<Vec<u8>, png::EncodingError> {
     let rgb = image.to_rgb();
     let encode = |filter| -> Result<Vec<u8>, png::EncodingError> {
@@ -198,7 +201,7 @@ pub fn encode_png(image: &Image) -> Result<Vec<u8>, png::EncodingError> {
     };
     let (filtered, plain) = std::thread::scope(|scope| {
         let plain = scope.spawn(|| encode(png::Filter::NoFilter));
-        let filtered = encode(png::Filter::Adaptive);
+        let filtered = encode(png::Filter::Up);
         (filtered, plain.join().expect("encoding does not panic"))
     });
     let (filtered, plain) = (filtered?, plain?);
@@ -209,35 +212,92 @@ pub fn encode_png(image: &Image) -> Result<Vec<u8>, png::EncodingError> {
     })
 }
 
-/// Writes the PNG file; a partly written file is removed again.
-fn write_png(path: &Path, image: &Image) -> Result<(), String> {
-    let png = encode_png(image).map_err(|error| error.to_string())?;
-    let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
-    let result = file.write_all(&png).map_err(|error| error.to_string());
+/// Writes `png` to `path`, over the file there if there is one. A disk that is
+/// too full shows before anything of the old file is overwritten. After an
+/// error a new file is removed again, an old one is never.
+fn write_file(path: &Path, png: &[u8]) -> io::Result<()> {
+    let existed = path.try_exists().unwrap_or(true);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let old_length = file.metadata()?.len();
+    let length = png.len() as u64;
+    let mut write = || {
+        if length > old_length {
+            file.set_len(length)?;
+        }
+        file.write_all(png)?;
+        file.set_len(length)
+    };
+    let result = write();
     if result.is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(path);
+        if !existed {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        } else if length > old_length {
+            let _ = file.set_len(old_length);
+        }
     }
     result
 }
 
+/// Writes the PNG file. When that fails it is written as `name` into the first
+/// of `folders` that takes it, so the capture is not lost. The error says what
+/// went wrong first, since a notification cuts off long texts, and then where
+/// the picture is.
+fn write_png(
+    path: &Path,
+    image: &Image,
+    name: &str,
+    folders: impl FnOnce() -> Vec<PathBuf>,
+) -> Result<(), String> {
+    let png = encode_png(image).map_err(|error| error.to_string())?;
+    let Err(error) = write_file(path, &png) else {
+        return Ok(());
+    };
+    let instead = folders()
+        .into_iter()
+        .map(|folder| folder.join(name))
+        // Nobody was asked about replacing a file there.
+        .find(|other| !other.exists() && write_file(other, &png).is_ok());
+    Err(match instead {
+        Some(other) => format!("{error}. Saved as {} instead.", other.display()),
+        None => format!("{error}: {}", path.display()),
+    })
+}
+
 /// Encodes and writes on a worker thread so the overlay can close at once.
-/// A failure is reported as a tray notification through `owner`. Call
+/// When the file cannot be written the picture goes to the Pictures folder, or
+/// the temporary one, and a tray notification through `owner` says so. Call
 /// `finish` before the process exits.
 pub fn save_in_background(owner: HWND, path: PathBuf, image: Image) {
     let owner = owner as usize;
     let save = std::thread::spawn(move || {
-        if let Err(error) = write_png(&path, &image) {
+        // Asked for only when needed: it can load more of the shell, which
+        // would stay in this process.
+        let folders = || {
+            let pictures = known_folder(&FOLDERID_Pictures, KF_FLAG_DEFAULT);
+            pictures.into_iter().chain([std::env::temp_dir()]).collect()
+        };
+        if let Err(error) = write_png(&path, &image, &file_name(&now()), folders) {
             tray::notify(
                 owner as HWND,
                 "Zirkshot could not save the screenshot",
-                &format!("{}: {error}", path.display()),
+                &error,
             );
         }
     });
     let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
     saves.retain(|save| !save.is_finished());
     saves.push(save);
+}
+
+/// Whether a save is still being written.
+pub fn in_progress() -> bool {
+    let saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+    saves.iter().any(|save| !save.is_finished())
 }
 
 /// Waits for the saves still being written: when the process exits it takes
@@ -341,5 +401,80 @@ mod tests {
         let png = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(decode(png, 300, 200), rgb);
+    }
+
+    /// A folder of its own in the temporary folder, removed when dropped.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let name = format!("zirkshot-{name}-{}", std::process::id());
+            let folder = Folder(std::env::temp_dir().join(name));
+            std::fs::create_dir_all(&folder.0).unwrap();
+            folder
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn small_image() -> Image {
+        Image {
+            width: 2,
+            height: 1,
+            pixels: vec![0x112233, 0x445566],
+        }
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_file_it_was_meant_to_replace() {
+        let folder = Folder::new("keep");
+        let path = folder.0.join("old.png");
+        std::fs::write(&path, b"old").unwrap();
+        // Another program has locked the content: opening works, writing fails.
+        let other = std::fs::File::open(&path).unwrap();
+        other.lock().unwrap();
+        assert!(write_png(&path, &small_image(), "", Vec::new).is_err());
+        other.unlock().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    #[test]
+    fn saving_over_a_longer_file_leaves_nothing_of_it() {
+        let folder = Folder::new("over");
+        let path = folder.0.join("old.png");
+        std::fs::write(&path, vec![7; 10_000]).unwrap();
+        write_png(&path, &small_image(), "", Vec::new).unwrap();
+        let png = std::fs::read(&path).unwrap();
+        assert!(png == encode_png(&small_image()).unwrap());
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_saved_goes_to_the_next_folder() {
+        let folder = Folder::new("next");
+        let gone = folder.0.join("gone");
+        let taken = folder.0.join("taken");
+        let free = folder.0.join("free");
+        for there in [&taken, &free] {
+            std::fs::create_dir(there).unwrap();
+        }
+        std::fs::write(taken.join("shot.png"), b"old").unwrap();
+        let folders = [gone.clone(), taken.clone(), free.clone()];
+        let path = gone.join("chosen.png");
+        let notice = write_png(&path, &small_image(), "shot.png", || folders.to_vec()).unwrap_err();
+        let saved = free.join("shot.png");
+        assert!(notice.ends_with(&format!(". Saved as {} instead.", saved.display())));
+        assert_eq!(
+            decode(std::fs::read(&saved).unwrap(), 2, 1),
+            small_image().to_rgb()
+        );
+        assert_eq!(std::fs::read(taken.join("shot.png")).unwrap(), b"old");
+        // Nowhere to put it: the notice names the file that was asked for.
+        let notice =
+            write_png(&path, &small_image(), "shot.png", || folders[..2].to_vec()).unwrap_err();
+        assert!(notice.ends_with(&format!(": {}", path.display())));
     }
 }

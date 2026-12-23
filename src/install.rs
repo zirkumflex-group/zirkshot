@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::GUID;
 
-use crate::{instance, registry, update, wide};
+use crate::{instance, registry, update, wide, windows_dir};
 
 const NAME: &str = "Zirkshot";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -31,9 +31,24 @@ const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstal
 
 /// Creates the shortcut; WScript.Shell is the simplest way to write a `.lnk`.
 const SHORTCUT_SCRIPT: &str = "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:ZIRKSHOT_LINK); $link.TargetPath = $env:ZIRKSHOT_EXE; $link.Save()";
-/// Removes the installed exe once the uninstalling process has exited (a
-/// running exe cannot be deleted), then the folder, only if it is empty.
-const REMOVE_SCRIPT: &str = "Wait-Process -Id $env:ZIRKSHOT_PID -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $env:ZIRKSHOT_EXE -Force -ErrorAction SilentlyContinue; try { [IO.Directory]::Delete($env:ZIRKSHOT_DIR) } catch {}";
+/// Removes the installed exe, and what an update leaves beside it, once the
+/// uninstalling process has exited, then the folder, only if it is empty. A
+/// running exe cannot be deleted, and an update check or a Save dialog may
+/// still run, so processes of exactly these files are stopped; for up to 10 s,
+/// as a virus scanner may hold a file too.
+const REMOVE_SCRIPT: &str = "
+Wait-Process -Id $env:ZIRKSHOT_PID -ErrorAction SilentlyContinue
+$files = @('', '.old', '.new') | ForEach-Object { $env:ZIRKSHOT_EXE + $_ }
+foreach ($try in 1..20) {
+    Get-Process -Name 'zirkshot*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $files -contains $_.Path } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $files -Force -ErrorAction SilentlyContinue
+    if (-not ($files | Where-Object { Test-Path -LiteralPath $_ })) { break }
+    Start-Sleep -Milliseconds 500
+}
+try { [IO.Directory]::Delete($env:ZIRKSHOT_DIR) } catch {}
+";
 
 /// A known folder, whether or not it exists yet.
 fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -107,8 +122,7 @@ pub fn register(exe: &Path) -> Result<(), String> {
 /// Starts Windows PowerShell hidden with `script`; values reach it through
 /// environment variables, so no quoting can break the script.
 fn powershell(script: &str, values: &[(&str, &OsStr)]) -> std::io::Result<Child> {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let program = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let program = windows_dir().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     Command::new(program)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .envs(values.iter().copied())
@@ -137,6 +151,12 @@ fn create_shortcut(exe: &Path) -> Result<(), String> {
     }
 }
 
+/// Tells the user something that cannot be a notification, as this process has
+/// no tray icon.
+pub fn report(text: &str) {
+    message(text, MB_OK | MB_ICONERROR);
+}
+
 fn message(text: &str, style: u32) -> i32 {
     // SAFETY: plain strings; no owner window.
     unsafe {
@@ -149,73 +169,154 @@ fn message(text: &str, style: u32) -> i32 {
     }
 }
 
-/// Copies `exe` to `target`, registers it and starts it. The new process
-/// waits for this one to exit before it takes over.
+/// Copies `exe` to `target`, registers it, closes the running Zirkshot and
+/// starts the new one, which waits for this process to exit before it takes
+/// over. The running one is closed last, so it stays when something fails.
 fn install(exe: &Path, target: &Path) -> Result<(), String> {
     let failed = |error: std::io::Error| error.to_string();
     fs::create_dir_all(target.parent().unwrap_or(target)).map_err(failed)?;
+    let first = !target.exists();
     // Written, not copied: a copy would carry the download's Zone.Identifier
     // stream along, as an installer's extracted files do not.
-    fs::write(target, fs::read(exe).map_err(failed)?).map_err(failed)?;
+    update::swap(target, &fs::read(exe).map_err(failed)?)?;
     register(target)?;
-    set_start_with_windows(target, true)?;
+    // Installed again, it leaves the choice the user has made since.
+    if first {
+        set_start_with_windows(target, true)?;
+    }
     // Zirkshot works without the shortcut, so a failure here is not fatal.
     let _ = create_shortcut(target);
+    if !instance::close_running() {
+        return Err(
+            "The running Zirkshot does not close. Quit it from its tray icon and try again.".into(),
+        );
+    }
     instance::start_successor(target, "--installed").map_err(failed)
 }
 
-/// Asks whether to install a release started from somewhere else. Returns
-/// true when the installed copy was started and takes over.
-pub fn offer(exe: &Path) -> bool {
+/// Asks whether to install a release started from somewhere else, while no
+/// Zirkshot or `another` one is running. Returns true when the installed copy
+/// was started and takes over.
+pub fn offer(exe: &Path, another: bool) -> bool {
     let (Some(dir), Some(target)) = (install_dir(), installed_exe()) else {
         return false;
     };
-    let question = format!(
-        "Install Zirkshot for your Windows account?\n\nIt goes to {}, starts with Windows \
-         and keeps itself up to date. No administrator rights are needed.\n\nChoose No to \
-         run it from here this time.",
-        dir.display()
-    );
+    let folder = dir.display();
+    let (question, otherwise) = if another {
+        let version = update::version_label();
+        (
+            format!(
+                "Zirkshot is already running. Install this copy, {version}, and replace it?\n\n\
+                 It goes to {folder}. The running Zirkshot closes, with any pins that are open."
+            ),
+            "The Zirkshot that was running is left as it is.",
+        )
+    } else {
+        (
+            format!(
+                "Install Zirkshot for your Windows account?\n\nIt goes to {folder}, starts with \
+                 Windows and keeps itself up to date. No administrator rights are needed.\n\n\
+                 Choose No to run it from here this time."
+            ),
+            "It runs from here this time.",
+        )
+    };
     if message(&question, MB_YESNO | MB_ICONQUESTION) != IDYES {
         return false;
     }
     match install(exe, &target) {
         Ok(()) => true,
         Err(error) => {
-            let text = format!(
-                "Zirkshot could not be installed:\n\n{error}\n\nIt runs from here this time."
-            );
-            message(&text, MB_OK | MB_ICONERROR);
+            report(&format!(
+                "Zirkshot could not be installed:\n\n{error}\n\n{otherwise}"
+            ));
             false
         }
     }
 }
 
 /// `--uninstall`, as Installed apps runs it: closes the running Zirkshot,
-/// removes the login entry, the Installed apps entry and the shortcut, then
-/// the installed files. Only the install folder is touched, never the folder
-/// this exe happens to run from.
+/// removes its registry entries and the shortcut, then the installed files.
+/// Only the install folder is touched, never the folder this exe happens to
+/// run from.
 pub fn uninstall() {
     instance::close_running();
     registry::delete(RUN_KEY, NAME);
     registry::delete(STARTUP_APPROVED_KEY, NAME);
     registry::delete_key(UNINSTALL_KEY);
+    registry::delete_key(registry::APP_KEY);
     if let Some(link) = shortcut() {
         let _ = fs::remove_file(link);
     }
     let (Some(dir), Some(exe)) = (install_dir(), installed_exe()) else {
         return;
     };
-    for suffix in [".old", ".new"] {
-        let _ = fs::remove_file(update::sibling(&exe, suffix));
-    }
-    let pid = std::process::id().to_string();
-    let _ = powershell(
+    let _ = remove_after(std::process::id(), &exe, &dir);
+}
+
+/// Starts the script that removes `exe` and `dir` once `process` has exited.
+fn remove_after(process: u32, exe: &Path, dir: &Path) -> std::io::Result<Child> {
+    let process = process.to_string();
+    powershell(
         REMOVE_SCRIPT,
         &[
-            ("ZIRKSHOT_PID", OsStr::new(&pid)),
+            ("ZIRKSHOT_PID", OsStr::new(&process)),
             ("ZIRKSHOT_EXE", exe.as_os_str()),
             ("ZIRKSHOT_DIR", dir.as_os_str()),
         ],
-    );
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stops a process when dropped, also when an assertion fails.
+    struct Running(Child);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Runs `exe`, a copy of ping, for a minute.
+    fn run(exe: &Path) -> Running {
+        let mut command = Command::new(exe);
+        command.args(["-n", "60", "127.0.0.1"]);
+        Running(command.stdout(Stdio::null()).spawn().unwrap())
+    }
+
+    #[test]
+    fn uninstalling_stops_helpers_of_the_installed_copy_only() {
+        let root = std::env::temp_dir().join(format!("zirkshot-remove-{}", std::process::id()));
+        let (dir, other) = (root.join("installed"), root.join("other"));
+        let ping = windows_dir().join(r"System32\ping.exe");
+        let copy_to = |folder: &Path| {
+            fs::create_dir_all(folder).unwrap();
+            let exe = folder.join("zirkshot.exe");
+            fs::copy(&ping, &exe).unwrap();
+            exe
+        };
+        let (exe, elsewhere) = (copy_to(&dir), copy_to(&other));
+        fs::copy(&ping, dir.join("zirkshot.exe.old")).unwrap();
+        fs::write(dir.join("zirkshot.exe.new"), b"half a download").unwrap();
+        let mut helper = run(&exe);
+        let mut before_update = run(&dir.join("zirkshot.exe.old"));
+        let mut unrelated = run(&elsewhere);
+        // The process to wait for, already gone.
+        let mut uninstaller = run(&elsewhere);
+        uninstaller.0.kill().unwrap();
+        uninstaller.0.wait().unwrap();
+
+        let mut script = remove_after(uninstaller.0.id(), &exe, &dir).unwrap();
+        assert!(script.wait().unwrap().success());
+        assert!(!dir.exists());
+        assert!(helper.0.try_wait().unwrap().is_some());
+        assert!(before_update.0.try_wait().unwrap().is_some());
+        assert!(unrelated.0.try_wait().unwrap().is_none());
+        drop(unrelated);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

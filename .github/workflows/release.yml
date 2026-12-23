@@ -1,7 +1,7 @@
 name: Release
 
-# Every push to main that changes more than Markdown checks and builds
-# Zirkshot, then publishes it as release v{version}-build.{run number} with
+# Every push to main that changes more than Markdown checks, builds and
+# starts Zirkshot, then publishes it as release v{version}-build.{run number} with
 # zirkshot.exe and SHA256SUMS.txt. Installed copies update themselves to the
 # release GitHub marks as latest (src/update.rs). Build numbers are this
 # workflow's run number: keep the file's name, or the count restarts at 1 and
@@ -44,6 +44,15 @@ jobs:
         env:
           ZIRKSHOT_BUILD: ${{ github.run_number }}
         run: cargo build --release --locked
+      # Installed copies run the same test before they switch to a new exe
+      # (src/update.rs), so one that fails it could not be updated to. Never
+      # without the argument: the exe would wait at its question whether to
+      # install it. Bash, because PowerShell does not wait for a windowed
+      # program or see its exit code.
+      - name: Start the release build
+        shell: bash
+        timeout-minutes: 2
+        run: target/release/zirkshot.exe --self-test
       - name: Publish
         shell: bash
         env:
